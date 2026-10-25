@@ -400,9 +400,7 @@ function fetchRealGpsPosition(isNative) {
 
   const watchIntervalRef = useRef(null);
 
-  // ---- start continuous watch ----
-
-  const stopWatch = useCallback(() => {
+  const clearLocalWatchers = useCallback(() => {
     if (watchIntervalRef.current !== null) {
       clearInterval(watchIntervalRef.current);
       watchIntervalRef.current = null;
@@ -417,16 +415,20 @@ function fetchRealGpsPosition(isNative) {
         navigator.geolocation.clearWatch(id);
       }
     }
+  }, [isNative]);
+
+  const stopWatch = useCallback(() => {
+    clearLocalWatchers();
 
     // Stop Android Foreground Service if running
     if (isNative && LocationEnabler && typeof LocationEnabler.stopTrackingService === 'function') {
       LocationEnabler.stopTrackingService().catch(() => {});
     }
-  }, [isNative]);
+  }, [isNative, clearLocalWatchers]);
 
   const startWatch = useCallback((onLocationUpdate, onWatchError) => {
-    // Clear any existing watcher and interval first
-    stopWatch();
+    // Clear any existing active watchers before starting fresh tracking
+    clearLocalWatchers();
 
     const handleSuccess = (position) => {
       if (!position?.coords) return;
@@ -518,7 +520,7 @@ function fetchRealGpsPosition(isNative) {
       // Start Android Foreground Service for background persistence
       if (LocationEnabler && typeof LocationEnabler.startTrackingService === 'function') {
         LocationEnabler.startTrackingService({
-          title: 'Arraivo Trip Active',
+          title: 'Arrivo Trip Active',
           text: 'Tracking your location to wake you up on time...',
         }).catch((e) => console.warn('[useLocationPermission] Foreground service notice:', e));
       }

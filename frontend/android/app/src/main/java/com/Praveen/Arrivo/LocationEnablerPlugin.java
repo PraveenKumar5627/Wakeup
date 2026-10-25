@@ -89,10 +89,27 @@ public class LocationEnablerPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void isTrackingActive(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("active", TripTrackingService.isRunning());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void startTrackingService(PluginCall call) {
         try {
-            String title = call.getString("title", "Arraivo Trip Active");
+            String title = call.getString("title", "Arrivo Trip Active");
             String text = call.getString("text", "Tracking your location to wake you up on time...");
+
+            // If service is already active in foreground, just update notification directly
+            if (TripTrackingService.isRunning()) {
+                TripTrackingService.updateActiveNotification(getContext(), title, text);
+                JSObject ret = new JSObject();
+                ret.put("started", true);
+                ret.put("alreadyRunning", true);
+                call.resolve(ret);
+                return;
+            }
 
             Intent intent = new Intent(getContext(), TripTrackingService.class);
             intent.setAction(TripTrackingService.ACTION_START);
@@ -107,6 +124,7 @@ public class LocationEnablerPlugin extends Plugin {
 
             JSObject ret = new JSObject();
             ret.put("started", true);
+            ret.put("alreadyRunning", false);
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Could not start tracking service: " + e.getMessage());
@@ -116,9 +134,11 @@ public class LocationEnablerPlugin extends Plugin {
     @PluginMethod
     public void stopTrackingService(PluginCall call) {
         try {
-            Intent intent = new Intent(getContext(), TripTrackingService.class);
-            intent.setAction(TripTrackingService.ACTION_STOP);
-            getContext().startService(intent);
+            if (TripTrackingService.isRunning()) {
+                Intent intent = new Intent(getContext(), TripTrackingService.class);
+                intent.setAction(TripTrackingService.ACTION_STOP);
+                getContext().startService(intent);
+            }
 
             JSObject ret = new JSObject();
             ret.put("stopped", true);
@@ -131,19 +151,13 @@ public class LocationEnablerPlugin extends Plugin {
     @PluginMethod
     public void updateTrackingNotification(PluginCall call) {
         try {
-            String title = call.getString("title", "Arraivo Trip Active");
+            String title = call.getString("title", "Arrivo Trip Active");
             String text = call.getString("text", "Traveling to destination...");
 
-            Intent intent = new Intent(getContext(), TripTrackingService.class);
-            intent.setAction(TripTrackingService.ACTION_START);
-            intent.putExtra(TripTrackingService.EXTRA_TITLE, title);
-            intent.putExtra(TripTrackingService.EXTRA_TEXT, text);
-
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                getContext().startForegroundService(intent);
-            } else {
-                getContext().startService(intent);
-            }
+            // Update notification in-place using NotificationManager directly.
+            // NEVER call startForegroundService() for notification updates, as that violates
+            // Android 12+ background start restrictions and triggers ForegroundServiceDidNotStartInTimeException.
+            TripTrackingService.updateActiveNotification(getContext(), title, text);
 
             JSObject ret = new JSObject();
             ret.put("updated", true);

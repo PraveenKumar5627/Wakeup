@@ -249,7 +249,7 @@ export default function App() {
         // Update persistent Android notification if native
         if (updateTrackingNotification) {
           updateTrackingNotification(
-            `Arraivo: ${dest.name || 'Trip Active'}`,
+            `Arrivo: ${dest.name || 'Trip Active'}`,
             `${dist < 10 ? dist.toFixed(1) : Math.round(dist)} km remaining • Alarm at ${thresh} km`
           );
         }
