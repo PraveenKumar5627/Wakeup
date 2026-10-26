@@ -605,6 +605,7 @@ export default function App() {
             onSnooze={handleSnooze}
             theme={theme}
             onToggleTheme={toggleTheme}
+            onGetLocation={getCurrentLocation}
           />
         );
 

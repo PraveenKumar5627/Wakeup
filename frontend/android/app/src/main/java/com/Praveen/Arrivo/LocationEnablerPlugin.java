@@ -1,9 +1,11 @@
 package com.Praveen.Arrivo;
 
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentSender;
 import android.location.LocationManager;
+import android.net.Uri;
 import android.provider.Settings;
 
 import com.getcapacitor.JSObject;
@@ -164,6 +166,45 @@ public class LocationEnablerPlugin extends Plugin {
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Could not update tracking notification: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void openGoogleMaps(PluginCall call) {
+        try {
+            String url = call.getString("url");
+            if (url == null || url.trim().isEmpty()) {
+                call.reject("URL cannot be empty");
+                return;
+            }
+
+            Uri uri = Uri.parse(url);
+
+            // Prefer opening the native Google Maps app if installed
+            Intent mapIntent = new Intent(Intent.ACTION_VIEW, uri);
+            mapIntent.setPackage("com.google.android.apps.maps");
+            mapIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            Context context = getActivity() != null ? getActivity() : getContext();
+
+            try {
+                context.startActivity(mapIntent);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                ret.put("target", "app");
+                call.resolve(ret);
+            } catch (ActivityNotFoundException e) {
+                // Google Maps app is not installed on device; fallback to web browser
+                Intent browserIntent = new Intent(Intent.ACTION_VIEW, uri);
+                browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(browserIntent);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                ret.put("target", "browser");
+                call.resolve(ret);
+            }
+        } catch (Exception ex) {
+            call.reject("Could not open Google Maps: " + ex.getMessage());
         }
     }
 

@@ -20,6 +20,11 @@ import {
   Sun,
   Moon,
 } from 'lucide-react';
+import {
+  openGoogleMapsRoute,
+  openGoogleMapsDestination,
+  extractCoordinates,
+} from '../utils/navigation';
 
 export default function ActiveTripScreen({
   destination,
@@ -38,9 +43,12 @@ export default function ActiveTripScreen({
   onSnooze,
   theme = 'light',
   onToggleTheme,
+  onGetLocation,
 }) {
   const [confirmStopOpen, setConfirmStopOpen] = useState(false);
   const [showLiveMap, setShowLiveMap] = useState(false);
+  const [navErrorModal, setNavErrorModal] = useState(null);
+  const [isOpeningMap, setIsOpeningMap] = useState(false);
   const [relativeUpdateText, setRelativeUpdateText] = useState('Just now');
 
   const mapContainerRef = useRef(null);
@@ -202,6 +210,158 @@ export default function ActiveTripScreen({
     }
   }, [showLiveMap, currentLocation, destination]);
 
+  // ── Google Maps Live Navigation Handlers ────────────────────────────────
+  const handleViewLiveMapClick = async () => {
+    if (isOpeningMap) return;
+    setIsOpeningMap(true);
+    try {
+      if (!destination || (!destination.lat && !destination.latitude && !destination.name)) {
+        setNavErrorModal({
+          title: 'Destination Missing',
+          message: 'No valid destination was found for this trip.',
+        });
+        return;
+      }
+
+      // Check for offline state
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setNavErrorModal({
+          title: 'No Internet Connection',
+          message: 'An active internet connection is recommended to compute live Google Maps navigation. Would you like to proceed anyway?',
+          canFallback: true,
+          actionLabel: 'Open Maps',
+          onAction: () => {
+            setNavErrorModal(null);
+            openGoogleMapsRoute({
+              origin: currentLocation,
+              destination,
+            }).catch(() => {});
+          },
+        });
+        return;
+      }
+
+      // Check for explicit GPS error states
+      if (gpsError) {
+        const errLower = gpsError.toLowerCase();
+        if (errLower.includes('denied') || errLower.includes('permission')) {
+          setNavErrorModal({
+            title: 'Location Permission Needed',
+            message: 'Location access is required to build the live navigation route from your current location. You can view the destination directly on Google Maps.',
+            canFallback: true,
+            actionLabel: 'View Destination',
+            onAction: () => {
+              setNavErrorModal(null);
+              openGoogleMapsDestination({ destination }).catch(() => {});
+            },
+          });
+          return;
+        }
+        if (errLower.includes('disabled') || errLower.includes('services')) {
+          setNavErrorModal({
+            title: 'Location Services Disabled',
+            message: 'Device location is turned off. Please enable GPS in device settings, or view the destination directly on Google Maps.',
+            canFallback: true,
+            actionLabel: 'View Destination',
+            onAction: () => {
+              setNavErrorModal(null);
+              openGoogleMapsDestination({ destination }).catch(() => {});
+            },
+          });
+          return;
+        }
+      }
+
+      // 1. Retrieve the user's actual, latest GPS location
+      let loc = currentLocation;
+      if (onGetLocation) {
+        try {
+          const fresh = await onGetLocation({ force: false });
+          if (fresh && (fresh.lat != null || fresh.latitude != null)) {
+            loc = fresh;
+          }
+        } catch (e) {
+          console.warn('[ActiveTripScreen] Live GPS retrieval notice:', e);
+        }
+      }
+
+      const coords = extractCoordinates(loc);
+
+      if (!coords) {
+        // Location could not be retrieved within timeout or unavailable
+        setNavErrorModal({
+          title: 'Location Unavailable',
+          message: 'Unable to retrieve your current GPS coordinates. Would you like to view the destination on Google Maps instead?',
+          canFallback: true,
+          actionLabel: 'View Destination',
+          onAction: () => {
+            setNavErrorModal(null);
+            openGoogleMapsDestination({ destination }).catch(() => {});
+          },
+        });
+        return;
+      }
+
+      // 2 & 3. Open Google Maps with current location as origin and selected destination as endpoint in driving mode
+      await openGoogleMapsRoute({
+        origin: coords,
+        destination,
+      });
+    } catch (err) {
+      console.error('[ActiveTripScreen] Error launching live map:', err);
+      setNavErrorModal({
+        title: 'Google Maps Unavailable',
+        message: 'Could not open Google Maps: ' + (err?.message || 'Please check that Google Maps or a browser is available.'),
+      });
+    } finally {
+      setIsOpeningMap(false);
+    }
+  };
+
+  const handleDestinationCardClick = async () => {
+    try {
+      if (!destination || (!destination.lat && !destination.latitude && !destination.name)) {
+        setNavErrorModal({
+          title: 'Destination Missing',
+          message: 'No destination was selected for this trip.',
+        });
+        return;
+      }
+
+      // 1. Check if current GPS location is available or can be retrieved
+      let loc = currentLocation;
+      if (!loc && onGetLocation) {
+        try {
+          const fresh = await onGetLocation({ force: false });
+          if (fresh && (fresh.lat != null || fresh.latitude != null)) {
+            loc = fresh;
+          }
+        } catch (_) {}
+      }
+
+      const coords = extractCoordinates(loc);
+
+      if (coords) {
+        // 2. If current location is available, show route to destination
+        await openGoogleMapsRoute({
+          origin: coords,
+          destination,
+        });
+      } else {
+        // 3. If current location is unavailable, open Google Maps centered on destination
+        await openGoogleMapsDestination({
+          destination,
+        });
+      }
+    } catch (err) {
+      console.error('[ActiveTripScreen] Error opening destination in map:', err);
+      setNavErrorModal({
+        title: 'Map Error',
+        message: 'Could not open destination in Google Maps: ' + (err?.message || 'Please check Google Maps or browser.'),
+      });
+    }
+  };
+
   return (
     <div className="screen-container arraivo-white-blue-screen">
       <StatusBar theme="light" />
@@ -256,11 +416,19 @@ export default function ActiveTripScreen({
 
       {/* Main Content */}
       <div className="arraivo-screen-content">
-        {/* Destination Card (Image removed per request) */}
+        {/* Destination Card */}
         <div
           className="arraivo-dest-card-clean"
-          onClick={() => setShowLiveMap(!showLiveMap)}
-          title="Click to view route on map"
+          onClick={handleDestinationCardClick}
+          title="Click to view destination or route on Google Maps"
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handleDestinationCardClick();
+            }
+          }}
         >
           <div className="dest-pin-badge">
             <MapPin size={22} className="text-blue-600" />
@@ -271,7 +439,16 @@ export default function ActiveTripScreen({
             <p className="dest-location-sub">{destCity}</p>
           </div>
 
-          <div className="dest-chevron-box">
+          <div
+            className="dest-chevron-box"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleDestinationCardClick();
+            }}
+            title="Open in Google Maps"
+            role="button"
+            tabIndex={0}
+          >
             <ChevronRight size={20} className="text-slate-400" />
           </div>
         </div>
@@ -447,15 +624,18 @@ export default function ActiveTripScreen({
           </button>
         </div>
 
-        {/* Secondary controls: Toggle Live Map & Simulator */}
+        {/* Secondary controls: View Live Map & Simulator */}
         <div className="arraivo-secondary-links-row">
           <button
+            id="btn-view-live-map"
             type="button"
             className="secondary-link-btn"
-            onClick={() => setShowLiveMap(!showLiveMap)}
+            onClick={handleViewLiveMapClick}
+            disabled={isOpeningMap}
+            title="Open live Google Maps driving navigation"
           >
             <Map size={13} />
-            <span>{showLiveMap ? 'Hide Live Map' : 'View Live Map'}</span>
+            <span>View Live Map</span>
           </button>
 
           <button
@@ -532,6 +712,35 @@ export default function ActiveTripScreen({
               >
                 Yes, End Trip
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Navigation Error / Graceful Fallback Modal */}
+      {navErrorModal && (
+        <div className="modal-overlay" onClick={() => setNavErrorModal(null)}>
+          <div className="modal-dialog-card" onClick={(e) => e.stopPropagation()}>
+            <h3 className="modal-title">{navErrorModal.title}</h3>
+            <p className="modal-desc">{navErrorModal.message}</p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-secondary-plain"
+                onClick={() => setNavErrorModal(null)}
+              >
+                Close
+              </button>
+              {navErrorModal.canFallback && navErrorModal.onAction && (
+                <button
+                  type="button"
+                  className="btn-danger-confirm"
+                  style={{ background: '#1E6BFF' }}
+                  onClick={navErrorModal.onAction}
+                >
+                  {navErrorModal.actionLabel || 'View Destination'}
+                </button>
+              )}
             </div>
           </div>
         </div>

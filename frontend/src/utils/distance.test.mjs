@@ -14,7 +14,7 @@ function assert(condition, message) {
 console.log('--- Running Distance & Alarm Logic Tests ---');
 
 // 1. Same point distance
-const d0 = haversineDistanceKm(11.0168, 76.9558, 11.0168, 76.9558);
+const d0 = haversineDistanceKm(11.0168, 76npx cap open android.9558, 11.0168, 76.9558);
 assert(d0 === 0, `Same point distance must be 0, got ${d0}`);
 
 // 2. Known distance: Chennai Central to Airport (~14.5 to 15 km)
@@ -143,4 +143,60 @@ assert(formatDuration(20) === '20 min', '20 min formatted correctly');
 assert(formatDuration(65) === '1 hr 5 min', '65 min formatted as 1 hr 5 min');
 assert(formatDuration(120) === '2 hr', '120 min formatted as 2 hr');
 
+// 14. Google Maps Navigation URL Construction Tests
+console.log('--- Google Maps Navigation URL Construction Tests ---');
+const {
+  extractCoordinates,
+  formatOriginParam,
+  formatDestinationParam,
+  buildGoogleMapsDirectionsUrl,
+  buildGoogleMapsSearchUrl,
+} = await import('./navigation.js');
+
+// 14.1 Coordinate extraction
+const c1 = extractCoordinates({ lat: 11.7851, lng: 79.3671 });
+assert(c1.lat === 11.7851 && c1.lng === 79.3671, 'Extract { lat, lng } coordinates');
+
+const c2 = extractCoordinates({ latitude: 12.9716, longitude: 77.5946 });
+assert(c2.lat === 12.9716 && c2.lng === 77.5946, 'Extract { latitude, longitude } coordinates');
+
+assert(extractCoordinates(null) === null, 'Extract null location returns null');
+assert(extractCoordinates({ lat: 'abc', lng: 79.0 }) === null, 'Extract invalid NaN latitude returns null');
+assert(extractCoordinates({ lat: 95, lng: 79.0 }) === null, 'Extract out-of-range latitude returns null');
+
+// 14.2 Origin formatting
+assert(formatOriginParam({ lat: 11.0168, lng: 76.9558 }) === '11.0168,76.9558', 'Format valid origin coordinates');
+assert(formatOriginParam(null) === '', 'Format null origin returns empty string');
+
+// 14.3 Destination formatting
+const destWithCoords = { name: 'Parikkal', city: 'Ulundurpettai', lat: 11.785145, lng: 79.367063 };
+assert(formatDestinationParam(destWithCoords) === '11.785145,79.367063', 'Format destination with lat/lng uses exact coordinates');
+
+const destWithoutCoords = { name: 'Parikkal', city: 'Ulundurpettai, Tamil Nadu' };
+assert(formatDestinationParam(destWithoutCoords).includes('Parikkal'), 'Format destination without coordinates encodes name/address');
+
+// 14.4 Directions URL for View Live Map (Driving mode with origin + destination)
+const userOrigin = { lat: 11.0168, lng: 76.9558 };
+const dirUrl = buildGoogleMapsDirectionsUrl(userOrigin, destWithCoords);
+assert(
+  dirUrl === 'https://www.google.com/maps/dir/?api=1&origin=11.0168,76.9558&destination=11.785145,79.367063&travelmode=driving',
+  `Directions URL with coordinates matches Google Maps Universal URL spec: ${dirUrl}`
+);
+
+// 14.5 Destination-only Centered URL (when location is unavailable)
+const searchUrl = buildGoogleMapsSearchUrl(destWithCoords);
+assert(
+  searchUrl === 'https://www.google.com/maps/search/?api=1&query=11.785145,79.367063',
+  `Destination centered search URL matches: ${searchUrl}`
+);
+
+// 14.6 Directions URL with named fallback
+const dirUrlNamed = buildGoogleMapsDirectionsUrl(userOrigin, destWithoutCoords);
+assert(
+  dirUrlNamed.startsWith('https://www.google.com/maps/dir/?api=1&origin=11.0168,76.9558&destination='),
+  'Directions URL with encoded name destination built properly'
+);
+assert(dirUrlNamed.endsWith('&travelmode=driving'), 'Directions URL includes driving mode');
+
 console.log('--- All Frontend Calculation Tests Passed Successfully! ---');
+
