@@ -29,9 +29,10 @@ import {
   getCustomAudioFile,
   deleteCustomAudioFile,
 } from '../utils/customAudioDB';
+import { saveUsername } from '../utils/userStorage';
 
 export default function SettingsScreen({
-  userName = 'Praveen',
+  userName = '',
   onUpdateUserName,
   locationPermStatus = 'granted',
   onRequestPermission,
@@ -143,10 +144,17 @@ export default function SettingsScreen({
     }
   };
 
+  useEffect(() => {
+    setNameInput(userName);
+  }, [userName]);
+
   const handleSaveName = () => {
-    if (nameInput.trim()) {
-      onUpdateUserName(nameInput.trim());
-      localStorage.setItem('arrivo_user_name', nameInput.trim());
+    const trimmed = nameInput.trim();
+    if (trimmed) {
+      saveUsername(trimmed);
+      if (onUpdateUserName) {
+        onUpdateUserName(trimmed);
+      }
     }
     setEditingName(false);
   };

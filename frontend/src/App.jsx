@@ -25,6 +25,8 @@ import AlarmAlertScreen from './screens/AlarmAlertScreen';
 import TripSummaryScreen from './screens/TripSummaryScreen';
 import PastTripsScreen from './screens/PastTripsScreen';
 import SettingsScreen from './screens/SettingsScreen';
+import UsernameWelcomeScreen from './screens/UsernameWelcomeScreen';
+import { getSavedUsername, saveUsername, clearSavedUsername } from './utils/userStorage';
 
 import { useLocationPermission } from './hooks/useLocationPermission';
 import {
@@ -39,14 +41,47 @@ import { alarmAudio } from './utils/audioAlarm';
 
 export default function App() {
   // ── Navigation State ─────────────────────────────────────────────────────
-  // 'splash' | 'home' | 'destination' | 'permission' | 'active_trip' | 'alarm' | 'summary' | 'trips' | 'settings'
+  // 'splash' | 'welcome' | 'home' | 'destination' | 'permission' | 'active_trip' | 'alarm' | 'summary' | 'trips' | 'settings'
   const [currentScreen, setCurrentScreen] = useState('splash');
   const [activeTab, setActiveTab] = useState('home');
 
   // ── User Profile ─────────────────────────────────────────────────────────
-  const [userName, setUserName] = useState(
-    () => localStorage.getItem('arrivo_user_name') || 'Praveen'
-  );
+  const [userName, setUserName] = useState(() => getSavedUsername() || '');
+
+  // ── Development Reset & Initialization ───────────────────────────────────
+  useEffect(() => {
+    // Expose resetArraivoUser for developer console testing
+    window.resetArraivoUser = () => {
+      clearSavedUsername();
+      setUserName('');
+      setCurrentScreen('welcome');
+      console.log('Arraivo: Username cleared. Navigated to welcome screen.');
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('reset') === 'user' || params.get('reset') === 'username') {
+      clearSavedUsername();
+      setUserName('');
+      setCurrentScreen('welcome');
+    }
+  }, []);
+
+  // ── Splash Screen & Welcome Navigation Handlers ───────────────────────────
+  const handleSplashFinish = useCallback(() => {
+    const saved = getSavedUsername();
+    if (saved) {
+      setUserName(saved);
+      setCurrentScreen('home');
+    } else {
+      setCurrentScreen('welcome');
+    }
+  }, []);
+
+  const handleWelcomeComplete = useCallback((savedName) => {
+    setUserName(savedName);
+    setCurrentScreen('home');
+    setActiveTab('home');
+  }, []);
 
   // ── Destination & Trip Parameters ────────────────────────────────────────
   const [destination, setDestination] = useState({
@@ -519,7 +554,10 @@ export default function App() {
   const renderScreen = () => {
     switch (currentScreen) {
       case 'splash':
-        return <SplashScreen onFinish={() => setCurrentScreen('home')} />;
+        return <SplashScreen onFinish={handleSplashFinish} />;
+
+      case 'welcome':
+        return <UsernameWelcomeScreen onComplete={handleWelcomeComplete} />;
 
       case 'home':
         return (
@@ -657,7 +695,10 @@ export default function App() {
         return (
           <SettingsScreen
             userName={userName}
-            onUpdateUserName={setUserName}
+            onUpdateUserName={(newName) => {
+              setUserName(newName);
+              saveUsername(newName);
+            }}
             locationPermStatus={locationPermStatus}
             onRequestPermission={requestPermission}
             onOpenLocationSettings={openLocationSettings}

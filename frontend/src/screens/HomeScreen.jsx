@@ -5,7 +5,7 @@ import arraivoLogo from '../assets/arraivo_splash.png';
 import { Settings, MapPin, Bell, ChevronRight, Navigation, Compass, Sun, Moon } from 'lucide-react';
 
 export default function HomeScreen({
-  userName = 'Praveen',
+  userName = '',
   recentTrips = [],
   onSetDestination,
   onSelectRecentTrip,
@@ -19,12 +19,17 @@ export default function HomeScreen({
   theme = 'light',
   onToggleTheme,
 }) {
-  // Determine smart time-of-day greeting
+  // Determine smart time-of-day greeting according to spec
+  // 5:00 AM–11:59 AM: Good Morning
+  // 12:00 PM–4:59 PM: Good Afternoon
+  // 5:00 PM–8:59 PM: Good Evening
+  // 9:00 PM–4:59 AM: Good Night
   const getGreeting = () => {
     const hour = new Date().getHours();
-    if (hour < 12) return 'Good Morning,';
-    if (hour < 17) return 'Good Afternoon,';
-    return 'Good Evening,';
+    if (hour >= 5 && hour < 12) return 'Good Morning,';
+    if (hour >= 12 && hour < 17) return 'Good Afternoon,';
+    if (hour >= 17 && hour < 21) return 'Good Evening,';
+    return 'Good Night,';
   };
 
   // Limit recent trips display to top 3 or 4 for dashboard

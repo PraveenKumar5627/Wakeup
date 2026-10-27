@@ -14,7 +14,7 @@ function assert(condition, message) {
 console.log('--- Running Distance & Alarm Logic Tests ---');
 
 // 1. Same point distance
-const d0 = haversineDistanceKm(11.0168, 76npx cap open android.9558, 11.0168, 76.9558);
+const d0 = haversineDistanceKm(11.0168, 76.9558, 11.0168, 76.9558);
 assert(d0 === 0, `Same point distance must be 0, got ${d0}`);
 
 // 2. Known distance: Chennai Central to Airport (~14.5 to 15 km)
