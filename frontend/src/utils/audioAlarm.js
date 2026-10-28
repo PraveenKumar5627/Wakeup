@@ -1,4 +1,8 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { getCustomAudioFile } from './customAudioDB.js';
+
+const AlarmAudio = registerPlugin('AlarmAudio');
+const isNative = Capacitor.isNativePlatform();
 
 class AlarmSoundManager {
   constructor() {
@@ -47,11 +51,34 @@ class AlarmSoundManager {
       this.customAudio = new Audio(this.customAudioUrl);
       this.customAudio.loop = true;
       this.customAudioName = fileName;
-      return true;
     } catch (err) {
       console.error('Failed to create custom audio object:', err);
-      return false;
     }
+
+    // Sync to native Android Alarm Player so custom songs use Android Alarm volume
+    if (isNative && blob) {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const resultStr = reader.result || '';
+            const commaIndex = resultStr.indexOf(',');
+            const base64Data = commaIndex >= 0 ? resultStr.substring(commaIndex + 1) : resultStr;
+            if (base64Data && AlarmAudio && typeof AlarmAudio.setCustomAudio === 'function') {
+              AlarmAudio.setCustomAudio({ base64Data, fileName }).catch((e) => {
+                console.warn('[AlarmAudio] Native setCustomAudio notice:', e);
+              });
+            }
+          } catch (e) {
+            console.warn('[AlarmAudio] Error parsing custom audio base64:', e);
+          }
+        };
+        reader.readAsDataURL(blob);
+      } catch (e) {
+        console.warn('[AlarmAudio] FileReader error:', e);
+      }
+    }
+    return true;
   }
 
   /**
@@ -84,6 +111,10 @@ class AlarmSoundManager {
       this.customAudioUrl = null;
     }
     this.customAudioName = '';
+
+    if (isNative && AlarmAudio && typeof AlarmAudio.clearCustomAudio === 'function') {
+      AlarmAudio.clearCustomAudio().catch(() => {});
+    }
   }
 
   playToneNote(tone, step = 0) {
@@ -131,6 +162,22 @@ class AlarmSoundManager {
   }
 
   previewTone(tone) {
+    if (isNative && AlarmAudio && typeof AlarmAudio.previewTone === 'function') {
+      this.stopPreview();
+      AlarmAudio.previewTone({ tone }).catch((err) => {
+        console.warn('[AlarmAudio] Native preview notice:', err);
+        this.fallbackWebPreview(tone);
+      });
+      this.previewTimer = setTimeout(() => {
+        this.stopPreview();
+      }, 4000);
+      return;
+    }
+
+    this.fallbackWebPreview(tone);
+  }
+
+  fallbackWebPreview(tone) {
     if (tone === 'custom') {
       if (this.customAudio) {
         this.stopPreview();
@@ -161,6 +208,9 @@ class AlarmSoundManager {
       clearTimeout(this.previewTimer);
       this.previewTimer = null;
     }
+    if (isNative && AlarmAudio && typeof AlarmAudio.stopPreview === 'function') {
+      AlarmAudio.stopPreview().catch(() => {});
+    }
     if (this.customAudio && !this.isPlaying) {
       this.customAudio.pause();
       this.customAudio.currentTime = 0;
@@ -179,6 +229,30 @@ class AlarmSoundManager {
       } catch (e) {}
     }
 
+    // On native Android, route alarm audio directly through Android's native Alarm volume stream
+    if (isNative && AlarmAudio && typeof AlarmAudio.startAlarm === 'function') {
+      AlarmAudio.startAlarm({ tone: activeTone }).catch((err) => {
+        console.warn('[AlarmAudio] Native startAlarm notice, falling back:', err);
+        this.playWebAlarmLoop(activeTone);
+      });
+
+      // Repeat vibration while alarm rings
+      let vibCount = 0;
+      this.timerId = setInterval(() => {
+        vibCount++;
+        if (typeof navigator !== 'undefined' && navigator.vibrate && vibCount % 2 === 0) {
+          try {
+            navigator.vibrate(300);
+          } catch (e) {}
+        }
+      }, 1000);
+      return;
+    }
+
+    this.playWebAlarmLoop(activeTone);
+  }
+
+  playWebAlarmLoop(activeTone) {
     // 1. Play Custom Song if selected and loaded
     if (activeTone === 'custom' && this.customAudio) {
       try {
@@ -227,6 +301,10 @@ class AlarmSoundManager {
   stopAlarm() {
     this.isPlaying = false;
     this.stopPreview();
+
+    if (isNative && AlarmAudio && typeof AlarmAudio.stopAlarm === 'function') {
+      AlarmAudio.stopAlarm().catch(() => {});
+    }
 
     if (this.customAudio) {
       this.customAudio.pause();

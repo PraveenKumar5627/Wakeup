@@ -206,6 +206,10 @@ public class TripTrackingService extends Service {
         releaseWakeLock();
 
         try {
+            AlarmPlayer.getInstance(this).stopAlarm();
+        } catch (Exception ignored) {}
+
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
             } else {
@@ -225,6 +229,9 @@ public class TripTrackingService extends Service {
         isRunning = false;
         activeInstance = null;
         releaseWakeLock();
+        try {
+            AlarmPlayer.getInstance(this).stopAlarm();
+        } catch (Exception ignored) {}
         super.onDestroy();
     }
 

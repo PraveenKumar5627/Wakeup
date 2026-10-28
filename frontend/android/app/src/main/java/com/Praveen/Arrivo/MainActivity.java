@@ -25,7 +25,11 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(LocationEnablerPlugin.class);
+        registerPlugin(AlarmAudioPlugin.class);
         super.onCreate(savedInstanceState);
+
+        // Route hardware volume keys to Android's Alarm volume slider
+        setVolumeControlStream(android.media.AudioManager.STREAM_ALARM);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
