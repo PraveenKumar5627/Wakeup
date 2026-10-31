@@ -4973,3 +4973,370 @@ input:checked + .toggle-slider:before {
   color: #94A3B8 !important;
 }
 
+
+/* ==========================================================================
+   ARRAIVO FULL RESPONSIVE SYSTEM
+   Breakpoints:
+   - Mobile       : <= 640px  -> Existing layout, unchanged
+   - Tablet       : 641px-1023px -> Remove phone frame, fill screen
+   - Laptop       : 1024px-1365px -> Sidebar nav + multi-column content
+   - Desktop      : 1366px-1919px -> Wider layout, generous spacing
+   - Large Desktop: 1920px+  -> Max-width cap, centered
+   ========================================================================== */
+
+/* =========================================================================
+   TABLET (641px - 1023px)
+   Remove the phone frame border/radius, fill the entire screen
+   ========================================================================= */
+@media (min-width: 641px) and (max-width: 1023px) {
+  .travel-alarm-viewport-wrapper {
+    padding: 0 !important;
+    background: var(--ta-bg-cream) !important;
+    align-items: flex-start !important;
+  }
+  .travel-alarm-phone-frame {
+    max-width: 100% !important;
+    width: 100% !important;
+    min-height: 100vh !important;
+    height: auto !important;
+    border-radius: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .bottom-nav-bar {
+    max-width: 100% !important;
+    width: 100% !important;
+    left: 0 !important;
+    right: 0 !important;
+    transform: none !important;
+    bottom: 0 !important;
+    top: auto !important;
+    flex-direction: row !important;
+    justify-content: space-around !important;
+    height: 68px !important;
+    border-top: 1px solid var(--ta-border) !important;
+    border-right: none !important;
+  }
+  .bottom-nav-bar::before { display: none !important; }
+  .nav-tab-item {
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 4px !important;
+    padding: 8px 0 !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+  }
+  .nav-tab-label { font-size: 12px !important; font-weight: 600 !important; }
+  .screen-container { margin-left: 0 !important; width: 100% !important; padding-bottom: 84px !important; }
+  .home-content { padding: 12px 32px 28px !important; }
+  .home-top-header { padding-left: 32px !important; padding-right: 32px !important; }
+  .greeting-heading { font-size: 32px !important; }
+  .recent-trips-list { display: grid !important; grid-template-columns: repeat(2, 1fr) !important; gap: 12px !important; }
+  .settings-scroll-content { padding: 0 32px 28px !important; }
+  .screen-settings .screen-header { padding-left: 32px !important; padding-right: 32px !important; }
+  .tone-chips-grid { grid-template-columns: repeat(3, 1fr) !important; }
+  .interactive-map-wrapper { height: 320px !important; margin: 0 32px 18px !important; }
+  .dest-search-bar-wrap { padding: 0 32px 8px !important; }
+  .dest-suggestions-dropdown { left: 32px !important; right: 32px !important; }
+  .destination-preview-card { margin: 0 32px 20px !important; }
+  .alarm-setup-section { padding: 0 32px 24px !important; }
+  .recent-chips-header { padding: 0 32px 6px !important; }
+  .quick-chips-scroll { padding: 0 32px 14px !important; }
+  .arraivo-light-topbar, .arrivo-trip-topbar { padding-left: 32px !important; padding-right: 32px !important; }
+  .arraivo-screen-content, .arrivo-trip-content { padding: 8px 32px 28px !important; }
+  .alarm-distance-radio-group { display: grid !important; grid-template-columns: repeat(2, 1fr) !important; gap: 10px !important; }
+  .screen-header { padding-left: 32px !important; padding-right: 32px !important; }
+  .past-trips-search-bar { margin: 0 32px 14px !important; }
+  .past-trips-list-container { padding: 0 32px !important; }
+  .screen-past-trips .screen-header { padding-left: 32px !important; padding-right: 32px !important; }
+  .screen-permission { padding: 0 40px 36px !important; }
+  .screen-trip-summary { padding: 0 40px 40px !important; }
+  .screen-alarm-alert { padding: 0 32px 40px !important; }
+}
+
+@media (min-width: 641px) and (max-width: 1023px) {
+  .travel-alarm-viewport-wrapper.theme-dark,
+  [data-theme="dark"] .travel-alarm-viewport-wrapper,
+  [data-theme="dark"].travel-alarm-viewport-wrapper {
+    background: #0B1120 !important;
+  }
+  [data-theme="dark"] .bottom-nav-bar, .theme-dark .bottom-nav-bar {
+    border-right: none !important;
+    border-top: 1px solid #1E293B !important;
+  }
+}
+
+/* =========================================================================
+   LAPTOP & DESKTOP (1024px+)
+   Sidebar navigation + multi-column content layout
+   ========================================================================= */
+@media (min-width: 1024px) {
+  .travel-alarm-viewport-wrapper {
+    padding: 0 !important;
+    background: var(--ta-bg-cream) !important;
+    align-items: flex-start !important;
+    justify-content: flex-start !important;
+    min-height: 100vh !important;
+  }
+  .travel-alarm-phone-frame {
+    max-width: 100% !important;
+    width: 100% !important;
+    min-height: 100vh !important;
+    height: auto !important;
+    border-radius: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    display: flex !important;
+    flex-direction: row !important;
+  }
+  .screen-container {
+    flex: 1 !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    margin-left: 220px !important;
+    width: calc(100% - 220px) !important;
+    padding-bottom: 40px !important;
+    overflow-x: hidden !important;
+  }
+  /* SIDEBAR NAVIGATION */
+  .bottom-nav-bar {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    right: auto !important;
+    bottom: 0 !important;
+    transform: none !important;
+    width: 220px !important;
+    max-width: 220px !important;
+    height: 100vh !important;
+    flex-direction: column !important;
+    justify-content: flex-start !important;
+    align-items: stretch !important;
+    padding: 24px 0 24px !important;
+    border-top: none !important;
+    border-right: 1px solid var(--ta-border) !important;
+    border-bottom: none !important;
+    box-shadow: 2px 0 20px rgba(0,0,0,0.06) !important;
+    gap: 2px !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
+    z-index: 9999 !important;
+  }
+  .bottom-nav-bar::before {
+    content: 'Arraivo';
+    display: block !important;
+    font-size: 22px;
+    font-weight: 800;
+    color: var(--ta-blue);
+    padding: 0 20px 24px;
+    letter-spacing: -0.4px;
+    border-bottom: 1px solid var(--ta-border);
+    margin-bottom: 12px;
+  }
+  .nav-tab-item {
+    flex-direction: row !important;
+    justify-content: flex-start !important;
+    align-items: center !important;
+    gap: 12px !important;
+    padding: 12px 20px !important;
+    border-radius: 10px !important;
+    margin: 0 8px !important;
+    text-align: left !important;
+    min-height: 46px !important;
+    transition: all 0.15s ease !important;
+  }
+  .nav-tab-item:hover { background: rgba(30,107,255,0.06) !important; }
+  .nav-tab-item.nav-tab-active { background: var(--ta-blue-light) !important; }
+  .nav-tab-label { font-size: 14px !important; font-weight: 600 !important; }
+  /* HOME SCREEN */
+  .home-top-header {
+    max-width: 900px !important; margin: 0 auto !important;
+    padding: max(24px, env(safe-area-inset-top, 24px)) 40px 14px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .home-content {
+    max-width: 900px !important; margin: 0 auto !important;
+    padding: 16px 40px 40px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .greeting-heading { font-size: clamp(28px, 2.5vw, 38px) !important; }
+  .greeting-sub { font-size: 16px !important; }
+  .hero-destination-card { padding: 24px 22px !important; }
+  .hero-title { font-size: 22px !important; }
+  .recent-trips-list { display: grid !important; grid-template-columns: repeat(3, 1fr) !important; gap: 14px !important; }
+  .recent-trip-card { flex-direction: column !important; align-items: flex-start !important; gap: 10px !important; padding: 16px !important; }
+  .recent-trip-left { width: 100% !important; }
+  /* SETTINGS SCREEN */
+  .screen-settings .screen-header {
+    max-width: 780px !important; margin: 0 auto !important;
+    padding-left: 40px !important; padding-right: 40px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .settings-scroll-content {
+    max-width: 780px !important; margin: 0 auto !important;
+    padding: 0 40px 40px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .tone-chips-grid { grid-template-columns: repeat(4, 1fr) !important; }
+  /* DESTINATION SEARCH SCREEN */
+  .screen-select-dest .screen-header { padding-left: 40px !important; padding-right: 40px !important; }
+  .screen-select-dest .dest-search-bar-wrap { padding: 0 40px 10px !important; max-width: 100% !important; box-sizing: border-box !important; }
+  .dest-suggestions-dropdown { left: 40px !important; right: 40px !important; }
+  .interactive-map-wrapper { height: 380px !important; margin: 0 40px 20px !important; border-radius: 20px !important; }
+  .destination-preview-card { margin: 0 40px 24px !important; }
+  .alarm-setup-section { padding: 0 40px 32px !important; }
+  .alarm-distance-radio-group { display: grid !important; grid-template-columns: repeat(2, 1fr) !important; gap: 10px !important; margin-bottom: 22px !important; }
+  .recent-chips-header { padding: 0 40px 8px !important; }
+  .quick-chips-scroll { padding: 0 40px 14px !important; }
+  /* ACTIVE TRIP SCREEN */
+  .arraivo-light-topbar, .arrivo-trip-topbar {
+    max-width: 900px !important; margin: 0 auto !important;
+    padding: max(18px, env(safe-area-inset-top, 18px)) 40px 12px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .arraivo-screen-content, .arrivo-trip-content {
+    max-width: 900px !important; margin: 0 auto !important;
+    padding: 8px 40px 40px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .metric-number-val { font-size: 20px !important; }
+  .gauge-donut-wrapper { width: 140px !important; height: 140px !important; }
+  .gauge-center-km { font-size: 21px !important; }
+  .traveling-dest-title { font-size: 22px !important; }
+  /* PAST TRIPS SCREEN */
+  .screen-past-trips .screen-header {
+    max-width: 780px !important; margin: 0 auto !important;
+    padding-left: 40px !important; padding-right: 40px !important;
+    width: 100% !important; box-sizing: border-box !important;
+  }
+  .past-trips-search-bar { max-width: 780px !important; margin: 0 auto 16px !important; padding: 12px 20px !important; box-sizing: border-box !important; }
+  .past-trips-list-container { max-width: 780px !important; margin: 0 auto !important; padding: 0 40px !important; box-sizing: border-box !important; }
+  .past-trips-card-stack { display: grid !important; grid-template-columns: repeat(2, 1fr) !important; gap: 14px !important; }
+  /* PERMISSION SCREEN */
+  .screen-permission { padding: 0 !important; max-width: 560px !important; margin: 0 auto !important; width: 100% !important; align-items: center !important; box-sizing: border-box !important; }
+  .permission-main-content { padding: 40px 40px 0 !important; max-width: 100% !important; width: 100% !important; box-sizing: border-box !important; }
+  .permission-actions-footer { max-width: 100% !important; width: 100% !important; padding: 24px 40px 48px !important; box-sizing: border-box !important; }
+  /* TRIP SUMMARY SCREEN */
+  .screen-trip-summary { padding: 0 !important; max-width: 600px !important; margin: 0 auto !important; width: 100% !important; box-sizing: border-box !important; }
+  .summary-main-content { padding: 48px 40px 0 !important; width: 100% !important; box-sizing: border-box !important; }
+  .summary-actions-footer { max-width: 100% !important; width: 100% !important; padding: 24px 40px 48px !important; box-sizing: border-box !important; }
+  /* ALARM ALERT SCREEN */
+  .screen-alarm-alert { max-width: 560px !important; margin: 0 auto !important; width: 100% !important; padding-left: 40px !important; padding-right: 40px !important; box-sizing: border-box !important; }
+  /* COMMON SCREEN HEADER */
+  .screen-header { padding-left: 40px !important; padding-right: 40px !important; padding-top: max(24px, env(safe-area-inset-top, 24px)) !important; box-sizing: border-box !important; }
+  /* WELCOME SCREEN */
+  .screen-welcome-onboarding { padding: 48px 40px 40px !important; }
+  .welcome-inner-container { max-width: 440px !important; }
+  .screen-splash { margin-left: 0 !important; width: 100% !important; }
+  /* MODALS: always fixed to viewport */
+  .modal-overlay, .arraivo-map-overlay, .arrivo-map-overlay {
+    position: fixed !important; left: 0 !important; right: 0 !important; top: 0 !important; bottom: 0 !important;
+  }
+}
+
+/* =========================================================================
+   LARGE DESKTOP (1366px+)
+   ========================================================================= */
+@media (min-width: 1366px) {
+  .bottom-nav-bar { width: 260px !important; max-width: 260px !important; }
+  .bottom-nav-bar::before { font-size: 24px !important; padding: 0 24px 28px !important; }
+  .nav-tab-item { padding: 13px 24px !important; margin: 0 10px !important; }
+  .nav-tab-label { font-size: 15px !important; }
+  .screen-container { margin-left: 260px !important; width: calc(100% - 260px) !important; }
+  .home-top-header { max-width: 1100px !important; padding-left: 56px !important; padding-right: 56px !important; }
+  .home-content { max-width: 1100px !important; padding: 20px 56px 48px !important; }
+  .greeting-heading { font-size: 42px !important; }
+  .recent-trips-list { grid-template-columns: repeat(4, 1fr) !important; }
+  .arraivo-screen-content, .arrivo-trip-content { max-width: 1100px !important; padding: 10px 56px 48px !important; }
+  .arraivo-light-topbar, .arrivo-trip-topbar { max-width: 1100px !important; padding-left: 56px !important; padding-right: 56px !important; }
+  .settings-scroll-content { max-width: 960px !important; padding: 0 56px 48px !important; }
+  .screen-settings .screen-header { max-width: 960px !important; padding-left: 56px !important; padding-right: 56px !important; }
+  .past-trips-search-bar { max-width: 960px !important; }
+  .past-trips-list-container { max-width: 960px !important; padding: 0 56px !important; }
+  .past-trips-card-stack { grid-template-columns: repeat(3, 1fr) !important; }
+  .screen-past-trips .screen-header { max-width: 960px !important; padding-left: 56px !important; padding-right: 56px !important; }
+  .interactive-map-wrapper { height: 440px !important; margin: 0 56px 24px !important; }
+  .screen-select-dest .dest-search-bar-wrap { padding: 0 56px 12px !important; }
+  .dest-suggestions-dropdown { left: 56px !important; right: 56px !important; }
+  .destination-preview-card { margin: 0 56px 28px !important; }
+  .alarm-setup-section { padding: 0 56px 40px !important; }
+  .recent-chips-header { padding: 0 56px 10px !important; }
+  .quick-chips-scroll { padding: 0 56px 16px !important; }
+}
+
+/* =========================================================================
+   ULTRA-WIDE (1920px+)
+   ========================================================================= */
+@media (min-width: 1920px) {
+  .home-top-header { max-width: 1400px !important; padding-left: 72px !important; padding-right: 72px !important; }
+  .home-content { max-width: 1400px !important; padding: 24px 72px 56px !important; }
+  .arraivo-screen-content, .arrivo-trip-content { max-width: 1400px !important; padding: 12px 72px 56px !important; }
+  .arraivo-light-topbar, .arrivo-trip-topbar { max-width: 1400px !important; padding-left: 72px !important; padding-right: 72px !important; }
+  .recent-trips-list { grid-template-columns: repeat(4, 1fr) !important; }
+  .settings-scroll-content { max-width: 1200px !important; padding: 0 72px 56px !important; }
+  .screen-settings .screen-header { max-width: 1200px !important; padding-left: 72px !important; padding-right: 72px !important; }
+  .past-trips-list-container { max-width: 1200px !important; padding: 0 72px !important; }
+  .past-trips-card-stack { grid-template-columns: repeat(4, 1fr) !important; }
+  .past-trips-search-bar { max-width: 1200px !important; }
+  .screen-past-trips .screen-header { max-width: 1200px !important; padding-left: 72px !important; padding-right: 72px !important; }
+}
+
+/* =========================================================================
+   DARK MODE OVERRIDES for LAPTOP+ SIDEBAR
+   ========================================================================= */
+@media (min-width: 1024px) {
+  .travel-alarm-viewport-wrapper.theme-dark,
+  [data-theme="dark"] .travel-alarm-viewport-wrapper,
+  [data-theme="dark"].travel-alarm-viewport-wrapper { background: #0B1120 !important; }
+  .bottom-nav-bar.theme-dark,
+  [data-theme="dark"] .bottom-nav-bar {
+    background-color: rgba(11,17,32,0.98) !important;
+    border-right-color: #1E293B !important;
+    border-top: none !important;
+    box-shadow: 2px 0 20px rgba(0,0,0,0.4) !important;
+  }
+  .theme-dark .bottom-nav-bar::before,
+  [data-theme="dark"] .bottom-nav-bar::before { color: #60A5FA !important; border-bottom-color: #1E293B !important; }
+  [data-theme="dark"] .nav-tab-item:hover, .theme-dark .nav-tab-item:hover { background: rgba(59,130,246,0.1) !important; }
+  [data-theme="dark"] .nav-tab-item.nav-tab-active, .theme-dark .nav-tab-item.nav-tab-active { background: rgba(59,130,246,0.18) !important; }
+}
+
+/* =========================================================================
+   OVERFLOW PREVENTION (>= 641px)
+   ========================================================================= */
+@media (min-width: 641px) {
+  .travel-alarm-phone-frame, .screen-container, .screen-home,
+  .screen-select-dest, .screen-past-trips, .screen-settings,
+  .arraivo-white-blue-screen, .arrivo-active-trip-screen { overflow-x: hidden !important; }
+  body { overflow-x: hidden !important; }
+  img { max-width: 100% !important; height: auto !important; }
+  .recent-trip-card, .past-trip-card { min-width: 0 !important; overflow: hidden !important; }
+  .recent-trip-dest, .past-trip-title { white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important; max-width: 100% !important; }
+  .modal-overlay, .arraivo-map-overlay, .arrivo-map-overlay,
+  .alarm-overlay, .android-loc-dialog-overlay {
+    position: fixed !important; left: 0 !important; right: 0 !important; top: 0 !important; bottom: 0 !important;
+  }
+}
+
+/* =========================================================================
+   SMALL MOBILE (< 380px) — tighten spacing
+   ========================================================================= */
+@media (max-width: 380px) {
+  .home-content { padding: 6px 12px 20px !important; }
+  .home-top-header { padding-left: 12px !important; padding-right: 12px !important; }
+  .greeting-heading { font-size: 22px !important; }
+  .hero-title { font-size: 15px !important; }
+  .hero-destination-card { padding: 14px 12px !important; }
+  .dest-search-bar-wrap { padding: 0 10px 6px !important; }
+  .dest-suggestions-dropdown { left: 10px !important; right: 10px !important; }
+  .interactive-map-wrapper { height: 200px !important; margin: 0 10px 12px !important; }
+  .alarm-setup-section { padding: 0 10px 16px !important; }
+  .settings-scroll-content { padding: 0 10px 20px !important; }
+  .past-trips-search-bar { margin: 0 10px 12px !important; }
+  .past-trips-list-container { padding: 0 10px !important; }
+  .arraivo-screen-content, .arrivo-trip-content { padding: 4px 10px 20px !important; }
+  .recent-chips-header { padding: 0 10px 6px !important; }
+  .quick-chips-scroll { padding: 0 10px 12px !important; }
+}
+
