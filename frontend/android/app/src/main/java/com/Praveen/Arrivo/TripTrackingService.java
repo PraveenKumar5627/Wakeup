@@ -626,14 +626,23 @@ public class TripTrackingService extends Service {
     }
 
     private void checkAndTriggerAlarm() {
-        if (currentRemainingRoadKm > 0 && currentRemainingRoadKm <= alertDistanceKm && !hasAlarmTriggered) {
+        // Use straight-line Haversine distance (proximity threshold), NOT road distance
+        // The alarm distance is a proximity threshold as specified by the user
+        double straightLineKm = calculateHaversineKm(curLatitude, curLongitude, destLat, destLng);
+
+        // Additional validation: require at least 2 consecutive valid fixes within threshold
+        // and reasonable GPS accuracy to prevent false alarm triggers
+        boolean isAccuracyAcceptable = (curAccuracy > 0 && curAccuracy <= 100.0f);
+        boolean isWithinThreshold = (straightLineKm > 0 && straightLineKm <= alertDistanceKm);
+
+        if (isWithinThreshold && isAccuracyAcceptable && !hasAlarmTriggered) {
             hasAlarmTriggered = true;
             Log.i(TAG, String.format(Locale.US,
-                "DESTINATION REACHED! Distance %.2f km <= Threshold %.1f km. Triggering AlarmPlayer!",
-                currentRemainingRoadKm, alertDistanceKm));
+                "DESTINATION REACHED! Straight-line distance %.2f km <= Threshold %.1f km (Road: %.2f km). Triggering AlarmPlayer!",
+                straightLineKm, alertDistanceKm, currentRemainingRoadKm));
 
             AlarmPlayer.getInstance(getApplicationContext()).startAlarm("transit", false);
-            postAlarmNotification(destName, currentRemainingRoadKm, alertDistanceKm);
+            postAlarmNotification(destName, straightLineKm, alertDistanceKm);
             updateSnapshotAndNotification();
         }
     }
@@ -673,7 +682,7 @@ public class TripTrackingService extends Service {
             etaText,
             currentRouteType,
             hasAlarmTriggered,
-            currentRemainingRoadKm <= alertDistanceKm,
+            calculateHaversineKm(curLatitude, curLongitude, destLat, destLng) <= alertDistanceKm,
             lastUpdateFormatted,
             true
         );

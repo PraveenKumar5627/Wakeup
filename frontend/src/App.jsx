@@ -33,6 +33,7 @@ import { useLocationPermission } from './hooks/useLocationPermission';
 
 const LocationEnabler = registerPlugin('LocationEnabler');
 import {
+  BACKEND_URL,
   calculateDistance,
   haversineDistanceKm,
   fetchTrips,
@@ -352,21 +353,27 @@ export default function App() {
         }
 
         // 3. Threshold Crossing Detection:
-        // When remaining distance <= selected threshold, trigger alarm ONCE.
-        const isWithinThreshold = dist <= thresh;
+        // Use straight-line Haversine distance as the proximity trigger (not road distance).
+        // This matches the native Android service alarm logic.
+        const proximityKm = haversineDistanceKm(curLat, curLng, dLat, dLng);
+        const isWithinThreshold = proximityKm <= thresh;
         const isSnoozed = Date.now() < snoozeUntilRef.current;
 
         if (isWithinThreshold && !isSnoozed && !alarmFiredRef.current) {
-          alarmFiredRef.current = true;
-          setIsAlarmActive(true);
-          alarmAudio.startAlarm();
-          setCurrentScreen('alarm');
+          // On native Android, TripTrackingService is the authoritative background alarm engine
+          // (which fires even when screen is OFF/locked). On web/browser, trigger here directly.
+          if (!isNative) {
+            alarmFiredRef.current = true;
+            setIsAlarmActive(true);
+            alarmAudio.startAlarm();
+            setCurrentScreen('alarm');
+          }
         }
       } catch (err) {
         console.warn('Distance evaluation notice:', err);
       }
     },
-    [updateTrackingNotification]
+    [updateTrackingNotification, isNative]
   );
 
   // ── Start Trip Action ────────────────────────────────────────────────────

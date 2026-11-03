@@ -663,12 +663,13 @@ function fetchRealGpsPosition(isNative) {
     if (!navigator?.permissions?.query) return;
 
     let permStatus = null;
+    let handleChange = null;
 
     const setupListener = async () => {
       try {
         permStatus = await navigator.permissions.query({ name: 'geolocation' });
 
-        const handleChange = () => {
+        handleChange = () => {
           if (permStatus.state === 'granted') {
             setLocationPermStatus('granted');
             setLocationError(null);
@@ -695,9 +696,9 @@ function fetchRealGpsPosition(isNative) {
     setupListener();
 
     return () => {
-      if (permStatus) {
+      if (permStatus && handleChange) {
         try {
-          permStatus.removeEventListener('change', () => {});
+          permStatus.removeEventListener('change', handleChange);
         } catch {}
       }
     };
