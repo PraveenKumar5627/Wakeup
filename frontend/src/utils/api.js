@@ -155,6 +155,11 @@ export async function calculateDistance({
   alertDistance,
   startLat,
   startLng,
+  previousLat,
+  previousLng,
+  accumulatedTravelledKm,
+  accuracy,
+  timestamp,
 }) {
   const currentLatitude = Number(currentLat);
   const currentLongitude = Number(currentLng);
@@ -171,8 +176,18 @@ export async function calculateDistance({
   );
 
   // Calculate local travelled distance fallback
-  let localTravelledKm = 0.0;
-  if (startLat != null && startLng != null) {
+  let localTravelledKm = accumulatedTravelledKm != null ? Number(accumulatedTravelledKm) : 0.0;
+  if (previousLat != null && previousLng != null) {
+    const stepDelta = haversineDistanceKm(
+      Number(previousLat),
+      Number(previousLng),
+      currentLatitude,
+      currentLongitude
+    );
+    if (stepDelta >= 0.008 && stepDelta <= 0.35) {
+      localTravelledKm = Number((localTravelledKm + stepDelta).toFixed(2));
+    }
+  } else if (localTravelledKm === 0.0 && startLat != null && startLng != null) {
     localTravelledKm = haversineDistanceKm(
       Number(startLat),
       Number(startLng),
@@ -194,6 +209,11 @@ export async function calculateDistance({
       alert_distance: alertDistKm,
       start_latitude: startLat != null ? Number(startLat) : undefined,
       start_longitude: startLng != null ? Number(startLng) : undefined,
+      previous_latitude: previousLat != null ? Number(previousLat) : undefined,
+      previous_longitude: previousLng != null ? Number(previousLng) : undefined,
+      accumulated_travelled_km: localTravelledKm,
+      accuracy: accuracy != null ? Number(accuracy) : undefined,
+      timestamp: timestamp || undefined,
     };
 
     const response = await fetch(`${BACKEND_URL}/calculate-distance`, {

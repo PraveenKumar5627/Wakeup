@@ -71,6 +71,7 @@ export function useLocationPermission() {
   const [locationError, setLocationError] = useState(null);
 
   const watchIdRef = useRef(null);
+  const nativeTripListenerRef = useRef(null);
   const lastFixTimestampRef = useRef(0);
   const lastFixCoordsRef = useRef(null);
   const isFetchingRef = useRef(false);
@@ -406,6 +407,13 @@ function fetchRealGpsPosition(isNative) {
       watchIntervalRef.current = null;
     }
 
+    if (nativeTripListenerRef.current) {
+      try {
+        nativeTripListenerRef.current.remove();
+      } catch (_) {}
+      nativeTripListenerRef.current = null;
+    }
+
     const id = watchIdRef.current;
     if (id !== null) {
       watchIdRef.current = null;
@@ -426,7 +434,7 @@ function fetchRealGpsPosition(isNative) {
     }
   }, [isNative, clearLocalWatchers]);
 
-  const startWatch = useCallback((onLocationUpdate, onWatchError) => {
+  const startWatch = useCallback((onLocationUpdate, onWatchError, tripConfig = null) => {
     // Clear any existing active watchers before starting fresh tracking
     clearLocalWatchers();
 
@@ -522,7 +530,47 @@ function fetchRealGpsPosition(isNative) {
         LocationEnabler.startTrackingService({
           title: 'Arrivo Trip Active',
           text: 'Tracking your location to wake you up on time...',
+          destLat: tripConfig?.destLat,
+          destLng: tripConfig?.destLng,
+          destName: tripConfig?.destName,
+          alertDistance: tripConfig?.alertDistance,
+          startLat: tripConfig?.startLat,
+          startLng: tripConfig?.startLng,
+          backendUrl: tripConfig?.backendUrl,
         }).catch((e) => console.warn('[useLocationPermission] Foreground service notice:', e));
+      }
+
+      // Attach native trip update listener for instantaneous push updates
+      if (LocationEnabler && typeof LocationEnabler.addListener === 'function') {
+        try {
+          LocationEnabler.addListener('onTripLocationUpdate', (status) => {
+            if (status && status.latitude && status.longitude) {
+              lastFixTimestampRef.current = Date.now();
+              setCurrentLocation({
+                lat: status.latitude,
+                lng: status.longitude,
+                accuracy: status.accuracy,
+                timestamp: status.timestamp,
+              });
+              setLastUpdated(status.lastUpdateFormatted || new Date().toLocaleTimeString());
+              setLocationFixStatus('ok');
+              setLocationError(null);
+              onLocationUpdate && onLocationUpdate({
+                lat: status.latitude,
+                lng: status.longitude,
+                accuracy: status.accuracy,
+                timestamp: status.timestamp,
+                ...status,
+              });
+            }
+          }).then((handle) => {
+            nativeTripListenerRef.current = handle;
+          }).catch((err) => {
+            console.warn('[useLocationPermission] Native listener notice:', err);
+          });
+        } catch (e) {
+          console.warn('[useLocationPermission] addListener setup warning:', e);
+        }
       }
     } else if (navigator.geolocation) {
       try {
@@ -541,6 +589,33 @@ function fetchRealGpsPosition(isNative) {
     // 2. Exact 5-Second Interval Engine
     // Ensures a reliable update approximately every 5 seconds even when device is stationary
     watchIntervalRef.current = setInterval(async () => {
+      // First check native trip service status if on native platform
+      if (isNative && LocationEnabler && typeof LocationEnabler.getLatestTripStatus === 'function') {
+        try {
+          const status = await LocationEnabler.getLatestTripStatus();
+          if (status && status.isRunning && status.latitude && status.longitude) {
+            lastFixTimestampRef.current = Date.now();
+            setCurrentLocation({
+              lat: status.latitude,
+              lng: status.longitude,
+              accuracy: status.accuracy,
+              timestamp: status.timestamp,
+            });
+            setLastUpdated(status.lastUpdateFormatted || new Date().toLocaleTimeString());
+            setLocationFixStatus('ok');
+            setLocationError(null);
+            onLocationUpdate && onLocationUpdate({
+              lat: status.latitude,
+              lng: status.longitude,
+              accuracy: status.accuracy,
+              timestamp: status.timestamp,
+              ...status,
+            });
+            return;
+          }
+        } catch (_) {}
+      }
+
       const elapsedSinceLastFix = Date.now() - lastFixTimestampRef.current;
       if (elapsedSinceLastFix >= 4000 && !isFetchingRef.current) {
         try {

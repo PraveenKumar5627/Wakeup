@@ -118,6 +118,45 @@ class DistanceRequest(BaseModel):
         ),
         description="Trip start longitude (optional, for calculating travelled distance)",
     )
+    previous_latitude: Optional[float] = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        validation_alias=AliasChoices(
+            "previous_latitude", "prev_lat", "prevLat", "previous_lat"
+        ),
+        description="Previous GPS latitude for step-by-step consecutive Haversine calculation",
+    )
+    previous_longitude: Optional[float] = Field(
+        default=None,
+        ge=-180.0,
+        le=180.0,
+        validation_alias=AliasChoices(
+            "previous_longitude", "prev_lng", "prevLng", "previous_lng"
+        ),
+        description="Previous GPS longitude for step-by-step consecutive Haversine calculation",
+    )
+    accumulated_travelled_km: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        validation_alias=AliasChoices(
+            "accumulated_travelled_km", "travelled_distance_km", "travelledKm", "accumulated_km"
+        ),
+        description="Total distance travelled so far accumulated by consecutive GPS movement",
+    )
+    accuracy: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="GPS accuracy in meters",
+    )
+    timestamp: Optional[str] = Field(
+        default=None,
+        description="Timestamp of the GPS fix (ISO 8601 or formatted string)",
+    )
+    trip_id: Optional[str] = Field(
+        default=None,
+        description="Active trip ID for session association",
+    )
 
     model_config = {
         "populate_by_name": True,
@@ -354,12 +393,37 @@ def calculate_distance(payload: DistanceRequest):
         time_part = f" (~{duration_text})" if duration_text else ""
         route_label = "road driving distance" if route_type == "road" else "straight-line"
 
-        # Calculate travelled distance if starting coordinates are provided
+        # Calculate travelled distance using accumulated consecutive movement or starting coordinates
         travelled_km = 0.0
         initial_total_km = distance_km
         progress_pct = 0.0
 
-        if payload.start_latitude is not None and payload.start_longitude is not None:
+        if payload.accumulated_travelled_km is not None and payload.accumulated_travelled_km >= 0.0:
+            travelled_km = float(payload.accumulated_travelled_km)
+            # If previous coordinates provided, calculate consecutive step delta
+            if payload.previous_latitude is not None and payload.previous_longitude is not None:
+                step = haversine_distance(
+                    payload.previous_latitude,
+                    payload.previous_longitude,
+                    payload.current_latitude,
+                    payload.current_longitude,
+                )
+                # Ignore stationary GPS jitter (< 8 meters) or unrealistic teleports (> 200 km/h in 5s = ~280m)
+                if 0.008 <= step <= 0.35:
+                    travelled_km = round(travelled_km + step, 2)
+            if payload.start_latitude is not None and payload.start_longitude is not None:
+                initial_total_km, _, _, _ = get_road_distance(
+                    payload.start_latitude,
+                    payload.start_longitude,
+                    payload.destination_latitude,
+                    payload.destination_longitude,
+                )
+            initial_total_km = max(initial_total_km, travelled_km + distance_km)
+            if initial_total_km > 0:
+                progress_pct = round(
+                    min(100.0, max(0.0, (travelled_km / initial_total_km) * 100.0)), 1
+                )
+        elif payload.start_latitude is not None and payload.start_longitude is not None:
             travelled_km, _, _, _ = get_road_distance(
                 payload.start_latitude,
                 payload.start_longitude,
@@ -405,6 +469,74 @@ def calculate_distance(payload: DistanceRequest):
         raise HTTPException(
             status_code=500, detail=f"Failed to calculate distance: {str(exc)}"
         )
+
+
+_ACTIVE_TRIP_STATE = {}
+
+
+class TripLocationUpdate(BaseModel):
+    trip_id: Optional[str] = Field(default="active-trip", description="Active trip session ID")
+    latitude: float = Field(..., ge=-90.0, le=90.0, description="Current GPS latitude")
+    longitude: float = Field(..., ge=-180.0, le=180.0, description="Current GPS longitude")
+    accuracy: Optional[float] = Field(default=None, description="GPS accuracy in meters")
+    timestamp: Optional[str] = Field(default=None, description="ISO timestamp")
+    destination_latitude: float = Field(..., ge=-90.0, le=90.0)
+    destination_longitude: float = Field(..., ge=-180.0, le=180.0)
+    alert_distance: float = Field(default=3.0, gt=0.0)
+    start_latitude: Optional[float] = None
+    start_longitude: Optional[float] = None
+    accumulated_travelled_km: Optional[float] = 0.0
+    previous_latitude: Optional[float] = None
+    previous_longitude: Optional[float] = None
+
+
+@app.post("/api/trip/update-location", response_model=DistanceResponse)
+def update_trip_location(payload: TripLocationUpdate):
+    """
+    Synchronizes real-time GPS location updates from native Android foreground service
+    or React frontend. Maintains live trip session status, calculates step delta,
+    road distance, and ETA.
+    """
+    req = DistanceRequest(
+        current_latitude=payload.latitude,
+        current_longitude=payload.longitude,
+        destination_latitude=payload.destination_latitude,
+        destination_longitude=payload.destination_longitude,
+        alert_distance=payload.alert_distance,
+        start_latitude=payload.start_latitude,
+        start_longitude=payload.start_longitude,
+        previous_latitude=payload.previous_latitude,
+        previous_longitude=payload.previous_longitude,
+        accumulated_travelled_km=payload.accumulated_travelled_km,
+        accuracy=payload.accuracy,
+        timestamp=payload.timestamp,
+        trip_id=payload.trip_id,
+    )
+    resp = calculate_distance(req)
+    _ACTIVE_TRIP_STATE[payload.trip_id or "active-trip"] = {
+        "last_update": time.time(),
+        "latitude": payload.latitude,
+        "longitude": payload.longitude,
+        "accuracy": payload.accuracy,
+        "timestamp": payload.timestamp or time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "distance_km": resp.distance_km,
+        "travelled_distance_km": resp.travelled_distance_km,
+        "duration_min": resp.duration_min,
+        "duration_text": resp.duration_text,
+        "alert": resp.alert,
+    }
+    return resp
+
+
+@app.get("/api/trip/active-status")
+def get_active_trip_status(trip_id: str = "active-trip"):
+    """
+    Returns latest stored real-time tracking status for an active trip.
+    """
+    status = _ACTIVE_TRIP_STATE.get(trip_id)
+    if not status:
+        return {"active": False}
+    return {"active": True, **status}
 
 
 @app.get("/calculate-distance", response_model=DistanceResponse)

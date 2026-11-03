@@ -90,10 +90,55 @@ public class LocationEnablerPlugin extends Plugin {
         }
     }
 
+    @Override
+    public void load() {
+        super.load();
+        TripTrackingService.setStatusListener(snapshot -> {
+            try {
+                JSObject ret = snapshotToJSObject(snapshot);
+                notifyListeners("onTripLocationUpdate", ret);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private JSObject snapshotToJSObject(TripTrackingService.TripSnapshot s) {
+        JSObject ret = new JSObject();
+        if (s == null) return ret;
+        ret.put("isRunning", s.isRunning);
+        ret.put("latitude", s.latitude);
+        ret.put("longitude", s.longitude);
+        ret.put("accuracy", s.accuracy);
+        ret.put("speed", s.speed);
+        ret.put("timestamp", s.timestamp);
+        ret.put("timestampIso", s.timestampIso);
+        ret.put("travelledDistanceKm", s.travelledDistanceKm);
+        ret.put("remainingDistanceKm", s.remainingDistanceKm);
+        ret.put("initialDistanceKm", s.initialDistanceKm);
+        ret.put("alertDistanceKm", s.alertDistanceKm);
+        ret.put("durationMin", s.durationMin);
+        ret.put("durationText", s.durationText);
+        ret.put("etaText", s.etaText);
+        ret.put("routeType", s.routeType);
+        ret.put("alarmFired", s.alarmFired);
+        ret.put("isWithinThreshold", s.isWithinThreshold);
+        ret.put("lastUpdateFormatted", s.lastUpdateFormatted);
+        ret.put("gpsActive", s.gpsActive);
+        return ret;
+    }
+
     @PluginMethod
     public void isTrackingActive(PluginCall call) {
-        JSObject ret = new JSObject();
+        TripTrackingService.TripSnapshot s = TripTrackingService.getLatestSnapshot();
+        JSObject ret = snapshotToJSObject(s);
         ret.put("active", TripTrackingService.isRunning());
+        ret.put("distanceKm", s != null ? s.remainingDistanceKm : -1.0);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getLatestTripStatus(PluginCall call) {
+        TripTrackingService.TripSnapshot s = TripTrackingService.getLatestSnapshot();
+        JSObject ret = snapshotToJSObject(s);
         call.resolve(ret);
     }
 
@@ -103,8 +148,23 @@ public class LocationEnablerPlugin extends Plugin {
             String title = call.getString("title", "Arrivo Trip Active");
             String text = call.getString("text", "Tracking your location to wake you up on time...");
 
-            // If service is already active in foreground, just update notification directly
+            Double destLat = call.getDouble("destLat");
+            Double destLng = call.getDouble("destLng");
+            String destName = call.getString("destName", "Destination");
+            Double alertDistance = call.getDouble("alertDistance", 3.0);
+            Double startLat = call.getDouble("startLat");
+            Double startLng = call.getDouble("startLng");
+            String backendUrl = call.getString("backendUrl", "http://10.0.2.2:8000");
+
+            // If service is already active in foreground, update trip configuration directly
             if (TripTrackingService.isRunning()) {
+                if (destLat != null && destLng != null) {
+                    TripTrackingService.updateTripConfig(
+                        destLat, destLng, destName,
+                        alertDistance != null ? alertDistance : 3.0,
+                        startLat, startLng, backendUrl
+                    );
+                }
                 TripTrackingService.updateActiveNotification(getContext(), title, text);
                 JSObject ret = new JSObject();
                 ret.put("started", true);
@@ -117,9 +177,20 @@ public class LocationEnablerPlugin extends Plugin {
             intent.setAction(TripTrackingService.ACTION_START);
             intent.putExtra(TripTrackingService.EXTRA_TITLE, title);
             intent.putExtra(TripTrackingService.EXTRA_TEXT, text);
+            if (destLat != null) intent.putExtra(TripTrackingService.EXTRA_DEST_LAT, destLat);
+            if (destLng != null) intent.putExtra(TripTrackingService.EXTRA_DEST_LNG, destLng);
+            if (destName != null) intent.putExtra(TripTrackingService.EXTRA_DEST_NAME, destName);
+            if (alertDistance != null) intent.putExtra(TripTrackingService.EXTRA_ALERT_DISTANCE, alertDistance);
+            if (startLat != null) intent.putExtra(TripTrackingService.EXTRA_START_LAT, startLat);
+            if (startLng != null) intent.putExtra(TripTrackingService.EXTRA_START_LNG, startLng);
+            if (backendUrl != null) intent.putExtra(TripTrackingService.EXTRA_BACKEND_URL, backendUrl);
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                getContext().startForegroundService(intent);
+                try {
+                    getContext().startForegroundService(intent);
+                } catch (Exception fgsEx) {
+                    getContext().startService(intent);
+                }
             } else {
                 getContext().startService(intent);
             }

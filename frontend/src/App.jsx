@@ -28,7 +28,10 @@ import SettingsScreen from './screens/SettingsScreen';
 import UsernameWelcomeScreen from './screens/UsernameWelcomeScreen';
 import { getSavedUsername, saveUsername, clearSavedUsername } from './utils/userStorage';
 
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { useLocationPermission } from './hooks/useLocationPermission';
+
+const LocationEnabler = registerPlugin('LocationEnabler');
 import {
   calculateDistance,
   haversineDistanceKm,
@@ -140,6 +143,8 @@ export default function App() {
   const simOffsetRef = useRef(0.04);
   const simTimerRef = useRef(null);
   const tripStartCoordsRef = useRef(null);
+  const lastEvalCoordsRef = useRef(null);
+  const accumulatedWebTravelledRef = useRef(0.0);
   const isStartingTripRef = useRef(false);
 
   // ── Screen Wake Lock ─────────────────────────────────────────────────────
@@ -213,6 +218,47 @@ export default function App() {
     };
   }, [isTripActive]);
 
+  // ── Native Background Trip Resume Synchronization ────────────────────────
+  useEffect(() => {
+    const handleResumeSync = async () => {
+      if (isTripActive && isNative && LocationEnabler && typeof LocationEnabler.getLatestTripStatus === 'function') {
+        try {
+          const status = await LocationEnabler.getLatestTripStatus();
+          if (status && status.isRunning && status.remainingDistanceKm != null && status.remainingDistanceKm >= 0) {
+            setRemainingDistanceKm(status.remainingDistanceKm);
+            if (status.travelledDistanceKm != null) {
+              setTravelledDistanceKm(status.travelledDistanceKm);
+            }
+            if (status.initialDistanceKm && status.initialDistanceKm > 0) {
+              setInitialDistanceKm((prev) => Math.max(prev || 0, status.initialDistanceKm));
+            }
+            if (status.durationText || status.durationMin) {
+              setRouteDetails({
+                routeType: status.routeType || 'road',
+                durationText: status.durationText || `${Math.round(status.durationMin)} min`,
+                durationMin: status.durationMin || Math.round(status.remainingDistanceKm * 2.2),
+                straightLineKm: status.straightLineKm || null,
+              });
+            }
+            if (status.alarmFired && !alarmFiredRef.current) {
+              alarmFiredRef.current = true;
+              setIsAlarmActive(true);
+              alarmAudio.startAlarm();
+              setCurrentScreen('alarm');
+            }
+          }
+        } catch (_) {}
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('focus', handleResumeSync);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('focus', handleResumeSync);
+    };
+  }, [isTripActive, isNative]);
+
   // ── Core Distance Evaluation & Real Distance Alarm Engine ────────────────
   const evaluateDistance = useCallback(
     async (lat, lng, dest, thresholdKm) => {
@@ -242,9 +288,22 @@ export default function App() {
 
         // 1. Instant local Haversine distance
         const straightDist = haversineDistanceKm(curLat, curLng, dLat, dLng);
-        const localTravelled = tripStartCoordsRef.current
-          ? haversineDistanceKm(tripStartCoordsRef.current.lat, tripStartCoordsRef.current.lng, curLat, curLng)
-          : 0.0;
+
+        // Accumulate consecutive movement distance for web / non-native fallback
+        const prevCoords = lastEvalCoordsRef.current;
+        if (prevCoords) {
+          const stepDelta = haversineDistanceKm(prevCoords.lat, prevCoords.lng, curLat, curLng);
+          if (stepDelta >= 0.008 && stepDelta <= 0.35) {
+            accumulatedWebTravelledRef.current = Number((accumulatedWebTravelledRef.current + stepDelta).toFixed(2));
+          }
+        }
+        lastEvalCoordsRef.current = { lat: curLat, lng: curLng };
+
+        const localTravelled = accumulatedWebTravelledRef.current > 0
+          ? accumulatedWebTravelledRef.current
+          : (tripStartCoordsRef.current
+            ? haversineDistanceKm(tripStartCoordsRef.current.lat, tripStartCoordsRef.current.lng, curLat, curLng)
+            : 0.0);
 
         setRemainingDistanceKm((prev) => (prev === null ? straightDist : prev));
         setTravelledDistanceKm((prev) => (prev === 0 ? localTravelled : prev));
@@ -258,6 +317,9 @@ export default function App() {
           alertDistance: thresh,
           startLat: tripStartCoordsRef.current?.lat,
           startLng: tripStartCoordsRef.current?.lng,
+          previousLat: prevCoords?.lat,
+          previousLng: prevCoords?.lng,
+          accumulatedTravelledKm: localTravelled,
         });
 
         const dist = Math.max(0, Number(result.distance_km));
@@ -377,14 +439,45 @@ export default function App() {
         });
     }
 
-    // Start continuous live GPS watch + 5-second interval engine
+    // Start continuous live GPS watch + 5-second interval engine with native trip configuration
     startWatch(
-      ({ lat, lng }) => {
+      (update) => {
         setGpsError(null);
-        evaluateDistance(lat, lng, dest, distKm);
+        if (update && update.remainingDistanceKm != null && update.travelledDistanceKm != null && update.remainingDistanceKm >= 0) {
+          setRemainingDistanceKm(update.remainingDistanceKm);
+          setTravelledDistanceKm(update.travelledDistanceKm);
+          if (update.initialDistanceKm && update.initialDistanceKm > 0) {
+            setInitialDistanceKm((prev) => Math.max(prev || 0, update.initialDistanceKm));
+          }
+          if (update.durationText || update.durationMin) {
+            setRouteDetails({
+              routeType: update.routeType || 'road',
+              durationText: update.durationText || `${Math.round(update.durationMin)} min`,
+              durationMin: update.durationMin || Math.round(update.remainingDistanceKm * 2.2),
+              straightLineKm: update.straightLineKm || null,
+            });
+          }
+          if (update.alarmFired && !alarmFiredRef.current) {
+            alarmFiredRef.current = true;
+            setIsAlarmActive(true);
+            alarmAudio.startAlarm();
+            setCurrentScreen('alarm');
+          }
+        } else if (update?.lat && update?.lng) {
+          evaluateDistance(update.lat, update.lng, dest, distKm);
+        }
       },
       (msg) => {
         setGpsError(msg);
+      },
+      {
+        destLat: dest?.lat,
+        destLng: dest?.lng,
+        destName: dest?.name || 'Destination',
+        alertDistance: distKm,
+        startLat: tripStartCoordsRef.current?.lat,
+        startLng: tripStartCoordsRef.current?.lng,
+        backendUrl: BACKEND_URL,
       }
     );
   };
@@ -440,6 +533,8 @@ export default function App() {
     if (simTimerRef.current) clearInterval(simTimerRef.current);
     const startCoords = tripStartCoordsRef.current;
     tripStartCoordsRef.current = null;
+    lastEvalCoordsRef.current = null;
+    accumulatedWebTravelledRef.current = 0.0;
     isStartingTripRef.current = false;
     setRemainingDistanceKm(null);
     setTravelledDistanceKm(0.0);

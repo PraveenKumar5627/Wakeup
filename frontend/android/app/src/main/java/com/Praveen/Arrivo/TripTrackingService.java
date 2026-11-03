@@ -10,23 +10,73 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.location.Location;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 
+
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * TripTrackingService
+ *
+ * Native Android Foreground Service for continuous, high-accuracy GPS tracking,
+ * step-by-step consecutive Haversine travelled distance accumulation, throttled
+ * road distance recalculation, and destination alarm triggering.
+ *
+ * Operates autonomously when:
+ * - Application is in the foreground.
+ * - Application is running in the background.
+ * - Mobile screen is turned OFF (deep sleep / keyguard).
+ * - Mobile is on the lock screen.
+ * - User switches to another application.
+ */
 public class TripTrackingService extends Service {
     private static final String TAG = "TripTrackingService";
 
     public static final String CHANNEL_ID = "arraivo_trip_channel";
+    public static final String ALARM_CHANNEL_ID = "arraivo_alarm_channel";
     public static final int NOTIFICATION_ID = 2026;
+    public static final int ALARM_NOTIFICATION_ID = 2027;
+
     public static final String ACTION_START = "ACTION_START";
     public static final String ACTION_STOP = "ACTION_STOP";
     public static final String ACTION_UPDATE = "ACTION_UPDATE";
+
     public static final String EXTRA_TITLE = "EXTRA_TITLE";
     public static final String EXTRA_TEXT = "EXTRA_TEXT";
+    public static final String EXTRA_DEST_LAT = "EXTRA_DEST_LAT";
+    public static final String EXTRA_DEST_LNG = "EXTRA_DEST_LNG";
+    public static final String EXTRA_DEST_NAME = "EXTRA_DEST_NAME";
+    public static final String EXTRA_ALERT_DISTANCE = "EXTRA_ALERT_DISTANCE";
+    public static final String EXTRA_START_LAT = "EXTRA_START_LAT";
+    public static final String EXTRA_START_LNG = "EXTRA_START_LNG";
+    public static final String EXTRA_BACKEND_URL = "EXTRA_BACKEND_URL";
 
     private static final String DEFAULT_TITLE = "Arrivo Trip Active";
     private static final String DEFAULT_TEXT = "Tracking your location to wake you up on time...";
@@ -34,7 +84,77 @@ public class TripTrackingService extends Service {
     private static volatile boolean isRunning = false;
     private static volatile TripTrackingService activeInstance = null;
 
-    private PowerManager.WakeLock wakeLock = null;
+    // Listener for real-time synchronization with Capacitor plugin & React UI
+    public interface TripStatusListener {
+        void onTripStatusUpdate(TripSnapshot snapshot);
+    }
+    private static volatile TripStatusListener statusListener = null;
+
+    public static void setStatusListener(TripStatusListener listener) {
+        statusListener = listener;
+    }
+
+    /**
+     * Complete thread-safe immutable snapshot of the active trip tracking state.
+     */
+    public static class TripSnapshot {
+        public final boolean isRunning;
+        public final double latitude;
+        public final double longitude;
+        public final float accuracy;
+        public final float speed;
+        public final long timestamp;
+        public final String timestampIso;
+        public final double travelledDistanceKm;
+        public final double remainingDistanceKm;
+        public final double initialDistanceKm;
+        public final double alertDistanceKm;
+        public final double durationMin;
+        public final String durationText;
+        public final String etaText;
+        public final String routeType;
+        public final boolean alarmFired;
+        public final boolean isWithinThreshold;
+        public final String lastUpdateFormatted;
+        public final boolean gpsActive;
+
+        public TripSnapshot(
+            boolean isRunning, double latitude, double longitude, float accuracy,
+            float speed, long timestamp, String timestampIso, double travelledDistanceKm,
+            double remainingDistanceKm, double initialDistanceKm, double alertDistanceKm,
+            double durationMin, String durationText, String etaText, String routeType,
+            boolean alarmFired, boolean isWithinThreshold, String lastUpdateFormatted,
+            boolean gpsActive
+        ) {
+            this.isRunning = isRunning;
+            this.latitude = latitude;
+            this.longitude = longitude;
+            this.accuracy = accuracy;
+            this.speed = speed;
+            this.timestamp = timestamp;
+            this.timestampIso = timestampIso;
+            this.travelledDistanceKm = travelledDistanceKm;
+            this.remainingDistanceKm = remainingDistanceKm;
+            this.initialDistanceKm = initialDistanceKm;
+            this.alertDistanceKm = alertDistanceKm;
+            this.durationMin = durationMin;
+            this.durationText = durationText;
+            this.etaText = etaText;
+            this.routeType = routeType;
+            this.alarmFired = alarmFired;
+            this.isWithinThreshold = isWithinThreshold;
+            this.lastUpdateFormatted = lastUpdateFormatted;
+            this.gpsActive = gpsActive;
+        }
+    }
+
+    private static volatile TripSnapshot latestSnapshot = new TripSnapshot(
+        false, 0.0, 0.0, 0.0f, 0.0f, 0L, "", 0.0, 0.0, 0.0, 3.0, 0.0, "", "", "road", false, false, "Not started", false
+    );
+
+    public static TripSnapshot getLatestSnapshot() {
+        return latestSnapshot;
+    }
 
     public static boolean isRunning() {
         return isRunning;
@@ -44,16 +164,70 @@ public class TripTrackingService extends Service {
         return activeInstance;
     }
 
+    public static double getLastCalculatedDistanceKm() {
+        TripSnapshot s = latestSnapshot;
+        return s != null ? s.remainingDistanceKm : -1.0;
+    }
+
+    public static boolean hasAlarmFired() {
+        TripSnapshot s = latestSnapshot;
+        return s != null && s.alarmFired;
+    }
+
+    // Android Hardware & Services
+    private PowerManager.WakeLock wakeLock = null;
+    private FusedLocationProviderClient fusedLocationClient = null;
+    private LocationCallback locationCallback = null;
+    private ExecutorService backgroundExecutor = null;
+
+    // Trip Configuration
+    private volatile double destLat = 0.0;
+    private volatile double destLng = 0.0;
+    private volatile String destName = "Destination";
+    private volatile double alertDistanceKm = 3.0;
+    private volatile Double startLat = null;
+    private volatile Double startLng = null;
+    private volatile String backendUrl = "http://10.0.2.2:8000";
+
+    // Accumulated Travelled Distance State (Consecutive movement summation)
+    private volatile double accumulatedTravelledKm = 0.0;
+    private volatile Double prevValidLat = null;
+    private volatile Double prevValidLng = null;
+    private volatile long prevValidLocationTime = 0L;
+
+    // Road Distance & ETA State
+    private volatile double currentRemainingRoadKm = -1.0;
+    private volatile double initialTotalRoadKm = 0.0;
+    private volatile double currentDurationMin = 0.0;
+    private volatile String currentDurationText = "";
+    private volatile String currentRouteType = "road";
+
+    // Network Routing Throttling State
+    private volatile long lastNetworkQueryTime = 0L;
+    private volatile double lastNetworkQueryTravelledKm = 0.0;
+    private volatile double lastNetworkQueryRoadKm = -1.0;
+    private volatile double lastNetworkQueryLat = 0.0;
+    private volatile double lastNetworkQueryLng = 0.0;
+    private volatile boolean isQueryingBackend = false;
+
+    // Alarm & Lifecycle State
+    private volatile boolean hasAlarmTriggered = false;
+    private volatile long lastFixTimestamp = 0L;
+    private volatile double curLatitude = 0.0;
+    private volatile double curLongitude = 0.0;
+    private volatile float curAccuracy = 0.0f;
+    private volatile float curSpeed = 0.0f;
+
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
-        Log.d(TAG, "onCreate: creating notification channel and entering foreground immediately");
+        Log.i(TAG, "onCreate: Initializing native TripTrackingService");
 
-        createNotificationChannel();
+        backgroundExecutor = Executors.newSingleThreadExecutor();
+        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
 
-        // Promptly enter foreground mode in onCreate BEFORE performing any asynchronous or slow work.
-        // This guarantees the Android OS foreground-service startup timer is immediately satisfied.
+        createNotificationChannels();
         enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
     }
 
@@ -62,8 +236,6 @@ public class TripTrackingService extends Service {
         Log.d(TAG, "onStartCommand invoked with startId: " + startId);
 
         if (intent == null) {
-            // Service was recreated by Android OS with null intent
-            Log.d(TAG, "onStartCommand: null intent received");
             if (!isRunning) {
                 enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
             }
@@ -83,15 +255,464 @@ public class TripTrackingService extends Service {
         if (title == null || title.trim().isEmpty()) title = DEFAULT_TITLE;
         if (text == null || text.trim().isEmpty()) text = DEFAULT_TEXT;
 
+        if (intent.hasExtra(EXTRA_DEST_LAT) && intent.hasExtra(EXTRA_DEST_LNG)) {
+            destLat = intent.getDoubleExtra(EXTRA_DEST_LAT, 0.0);
+            destLng = intent.getDoubleExtra(EXTRA_DEST_LNG, 0.0);
+            String name = intent.getStringExtra(EXTRA_DEST_NAME);
+            if (name != null && !name.trim().isEmpty()) destName = name.trim();
+            alertDistanceKm = intent.getDoubleExtra(EXTRA_ALERT_DISTANCE, 3.0);
+
+            if (intent.hasExtra(EXTRA_START_LAT)) {
+                startLat = intent.getDoubleExtra(EXTRA_START_LAT, 0.0);
+            }
+            if (intent.hasExtra(EXTRA_START_LNG)) {
+                startLng = intent.getDoubleExtra(EXTRA_START_LNG, 0.0);
+            }
+            if (intent.hasExtra(EXTRA_BACKEND_URL)) {
+                String url = intent.getStringExtra(EXTRA_BACKEND_URL);
+                if (url != null && !url.trim().isEmpty()) backendUrl = url;
+            }
+
+            resetTripMetrics();
+            Log.i(TAG, String.format(Locale.US,
+                "Configured Trip: Dest=%s (%.6f, %.6f), AlertThreshold=%.1f km, Backend=%s",
+                destName, destLat, destLng, alertDistanceKm, backendUrl));
+        }
+
         if (!isRunning) {
             enterForeground(title, text);
         } else {
-            // Already in foreground: update the notification in place without re-running startForeground
             updateNotification(title, text);
         }
 
         acquireWakeLock();
+        startNativeLocationUpdates();
+
         return START_NOT_STICKY;
+    }
+
+    private void resetTripMetrics() {
+        accumulatedTravelledKm = 0.0;
+        prevValidLat = null;
+        prevValidLng = null;
+        prevValidLocationTime = 0L;
+        currentRemainingRoadKm = -1.0;
+        initialTotalRoadKm = 0.0;
+        lastNetworkQueryTime = 0L;
+        lastNetworkQueryTravelledKm = 0.0;
+        lastNetworkQueryRoadKm = -1.0;
+        lastNetworkQueryLat = 0.0;
+        lastNetworkQueryLng = 0.0;
+        hasAlarmTriggered = false;
+    }
+
+    public static void updateTripConfig(
+        double dLat, double dLng, String dName, double alertDist,
+        Double sLat, Double sLng, String bUrl
+    ) {
+        TripTrackingService instance = activeInstance;
+        if (instance != null) {
+            instance.destLat = dLat;
+            instance.destLng = dLng;
+            if (dName != null && !dName.trim().isEmpty()) instance.destName = dName;
+            instance.alertDistanceKm = alertDist;
+            instance.startLat = sLat;
+            instance.startLng = sLng;
+            if (bUrl != null && !bUrl.trim().isEmpty()) instance.backendUrl = bUrl;
+            instance.resetTripMetrics();
+            Log.i(TAG, String.format(Locale.US,
+                "Trip config updated: Dest=%s (%.6f, %.6f), Alert=%.1fkm",
+                instance.destName, dLat, dLng, alertDist));
+            instance.startNativeLocationUpdates();
+        }
+    }
+
+    private void startNativeLocationUpdates() {
+        if (fusedLocationClient == null) {
+            fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
+        }
+
+        boolean hasFineLoc = ActivityCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED;
+        boolean hasCoarseLoc = ActivityCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED;
+
+        if (!hasFineLoc && !hasCoarseLoc) {
+            Log.w(TAG, "Cannot start native location updates: GPS permissions not granted");
+            return;
+        }
+
+        // Target: 5,000ms interval, 3,000ms min interval, high accuracy priority
+        LocationRequest locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000)
+            .setMinUpdateIntervalMillis(3000)
+            .setMinUpdateDistanceMeters(0)
+            .setWaitForAccurateLocation(false)
+            .setMaxUpdateDelayMillis(6000)
+            .build();
+
+        if (locationCallback == null) {
+            locationCallback = new LocationCallback() {
+                @Override
+                public void onLocationResult(LocationResult locationResult) {
+                    if (locationResult == null) return;
+                    Location location = locationResult.getLastLocation();
+                    if (location == null) return;
+                    handleNewLocation(location);
+                }
+            };
+        }
+
+        try {
+            fusedLocationClient.removeLocationUpdates(locationCallback);
+            fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper())
+                .addOnSuccessListener(aVoid -> Log.i(TAG, "Native FusedLocation updates active: 5s target interval"))
+                .addOnFailureListener(e -> Log.e(TAG, "Failed to start FusedLocation updates: " + e.getMessage()));
+        } catch (SecurityException secEx) {
+            Log.e(TAG, "SecurityException requesting location updates: " + secEx.getMessage());
+        }
+    }
+
+    private void stopNativeLocationUpdates() {
+        if (fusedLocationClient != null && locationCallback != null) {
+            try {
+                fusedLocationClient.removeLocationUpdates(locationCallback);
+                Log.i(TAG, "Native FusedLocation updates stopped");
+            } catch (Exception e) {
+                Log.w(TAG, "Notice stopping location updates: " + e.getMessage());
+            }
+        }
+        locationCallback = null;
+        resetTripMetrics();
+    }
+
+    /**
+     * Handles incoming GPS fixes every ~5 seconds.
+     * Computes consecutive Haversine travelled distance, filters stationary jitter,
+     * throttles network route queries, updates estimated road distance & ETA,
+     * checks threshold alarm, and publishes state to Snapshot.
+     */
+    private void handleNewLocation(Location location) {
+        long now = System.currentTimeMillis();
+
+        // 1. Filter out stale fixes (older than 30 seconds)
+        if (now - location.getTime() > 30000) {
+            Log.d(TAG, "Ignored stale GPS fix: age=" + (now - location.getTime()) + "ms");
+            return;
+        }
+
+        // 2. Filter out poor accuracy fixes (> 150 meters)
+        if (location.hasAccuracy() && location.getAccuracy() > 150.0f) {
+            Log.d(TAG, "Ignored low-accuracy GPS fix: accuracy=" + location.getAccuracy() + "m");
+            return;
+        }
+
+        double curLat = location.getLatitude();
+        double curLng = location.getLongitude();
+        curLatitude = curLat;
+        curLongitude = curLng;
+        curAccuracy = location.getAccuracy();
+        curSpeed = location.getSpeed();
+        lastFixTimestamp = now;
+
+        // Initialize starting position on first valid fix
+        if (startLat == null || startLng == null) {
+            startLat = curLat;
+            startLng = curLng;
+        }
+
+        // 3. Step-by-Step Consecutive Haversine Travelled Distance Calculation
+        if (prevValidLat != null && prevValidLng != null) {
+            double stepDeltaKm = calculateHaversineKm(prevValidLat, prevValidLng, curLat, curLng);
+            double stepDeltaMeters = stepDeltaKm * 1000.0;
+            long timeDeltaMs = now - prevValidLocationTime;
+            double timeDeltaSec = Math.max(0.1, timeDeltaMs / 1000.0);
+
+            // Filter stationary GPS jitter: ignore displacement < 8 meters when user is stationary
+            // Filter extreme GPS teleport jumps: speed > 140 m/s (~500 km/h) is unrealistic for surface transit
+            boolean isJitter = stepDeltaMeters < 8.0;
+            boolean isTeleportJump = (stepDeltaMeters / timeDeltaSec) > 140.0;
+
+            if (!isJitter && !isTeleportJump) {
+                accumulatedTravelledKm += stepDeltaKm;
+                prevValidLat = curLat;
+                prevValidLng = curLng;
+                prevValidLocationTime = now;
+            } else if (stepDeltaMeters >= 8.0) {
+                prevValidLat = curLat;
+                prevValidLng = curLng;
+                prevValidLocationTime = now;
+            }
+        } else {
+            prevValidLat = curLat;
+            prevValidLng = curLng;
+            prevValidLocationTime = now;
+        }
+
+        Log.i(TAG, String.format(Locale.US,
+            "Native GPS Fix: (%.6f, %.6f) | Accuracy: %.1fm | Travelled: %.2f km",
+            curLat, curLng, curAccuracy, accumulatedTravelledKm));
+
+        // 4. Update estimated road distance locally between network queries
+        if (lastNetworkQueryRoadKm > 0) {
+            double distanceSinceLastNetworkQuery = Math.max(0.0, accumulatedTravelledKm - lastNetworkQueryTravelledKm);
+            currentRemainingRoadKm = Math.max(0.0, Math.round((lastNetworkQueryRoadKm - distanceSinceLastNetworkQuery) * 100.0) / 100.0);
+        } else {
+            double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
+            currentRemainingRoadKm = Math.round(straightKm * 1.25 * 100.0) / 100.0;
+            if (initialTotalRoadKm <= 0.0) initialTotalRoadKm = currentRemainingRoadKm;
+        }
+
+        // Publish live state snapshot to listeners immediately on every 5s fix
+        updateSnapshotAndNotification();
+        checkAndTriggerAlarm();
+
+        // 5. Determine if we should query the network routing API or use throttled estimation
+        boolean shouldQueryRouteNetwork = false;
+        if (lastNetworkQueryTime == 0L) {
+            // First fix: immediate route query
+            shouldQueryRouteNetwork = true;
+        } else {
+            double distSinceLastQueryKm = calculateHaversineKm(lastNetworkQueryLat, lastNetworkQueryLng, curLat, curLng);
+            long elapsedSinceLastQueryMs = now - lastNetworkQueryTime;
+
+            // Recalculate route if user moved >= 150m, or >= 45s elapsed with >= 30m movement,
+            // or approaching alert threshold (remaining road <= 1.5x threshold) with >= 60m movement
+            if (distSinceLastQueryKm >= 0.15) {
+                shouldQueryRouteNetwork = true;
+            } else if (elapsedSinceLastQueryMs >= 45000L && distSinceLastQueryKm >= 0.03) {
+                shouldQueryRouteNetwork = true;
+            } else if (currentRemainingRoadKm > 0 && currentRemainingRoadKm <= (alertDistanceKm * 1.5) && distSinceLastQueryKm >= 0.06) {
+                shouldQueryRouteNetwork = true;
+            }
+        }
+
+        // Dispatch background network route query if eligible and not already busy
+        if (shouldQueryRouteNetwork && !isQueryingBackend) {
+            if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
+                backgroundExecutor.execute(() -> queryBackendRouteAndEvaluate(curLat, curLng));
+            }
+        }
+    }
+
+    /**
+     * Dispatches an asynchronous HTTP POST to the backend /calculate-distance or /api/trip/update-location.
+     */
+    private void queryBackendRouteAndEvaluate(double curLat, double curLng) {
+        if (Math.abs(destLat) < 0.0001 && Math.abs(destLng) < 0.0001) return;
+
+        isQueryingBackend = true;
+        double distKm = -1.0;
+        boolean alert = false;
+        double durMin = 0.0;
+        String durText = "";
+        String routeType = "road";
+        boolean backendSuccess = false;
+
+        String[] candidateUrls = new String[] {
+            backendUrl,
+            "http://10.0.2.2:8000",
+            "http://localhost:8000"
+        };
+
+        for (String baseUrl : candidateUrls) {
+            if (baseUrl == null || baseUrl.trim().isEmpty()) continue;
+            String endpoint = baseUrl.replaceAll("/+$", "") + "/calculate-distance";
+            try {
+                JSONObject jsonRequest = new JSONObject();
+                jsonRequest.put("current_latitude", curLat);
+                jsonRequest.put("current_longitude", curLng);
+                jsonRequest.put("destination_latitude", destLat);
+                jsonRequest.put("destination_longitude", destLng);
+                jsonRequest.put("alert_distance", alertDistanceKm);
+                jsonRequest.put("accumulated_travelled_km", accumulatedTravelledKm);
+                if (startLat != null) jsonRequest.put("start_latitude", startLat);
+                if (startLng != null) jsonRequest.put("start_longitude", startLng);
+                if (prevValidLat != null) jsonRequest.put("previous_latitude", prevValidLat);
+                if (prevValidLng != null) jsonRequest.put("previous_longitude", prevValidLng);
+                jsonRequest.put("accuracy", curAccuracy);
+
+                byte[] postBytes = jsonRequest.toString().getBytes(StandardCharsets.UTF_8);
+
+                URL url = new URL(endpoint);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(3000);
+                conn.setDoOutput(true);
+
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(postBytes);
+                    os.flush();
+                }
+
+                int code = conn.getResponseCode();
+                if (code == 200) {
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = reader.readLine()) != null) sb.append(line);
+                        JSONObject jsonResponse = new JSONObject(sb.toString());
+
+                        distKm = jsonResponse.getDouble("distance_km");
+                        alert = jsonResponse.getBoolean("alert");
+                        if (jsonResponse.has("duration_min") && !jsonResponse.isNull("duration_min")) {
+                            durMin = jsonResponse.getDouble("duration_min");
+                        }
+                        if (jsonResponse.has("duration_text") && !jsonResponse.isNull("duration_text")) {
+                            durText = jsonResponse.getString("duration_text");
+                        }
+                        if (jsonResponse.has("route_type") && !jsonResponse.isNull("route_type")) {
+                            routeType = jsonResponse.getString("route_type");
+                        }
+                        backendSuccess = true;
+                        Log.i(TAG, String.format(Locale.US,
+                            "Backend Distance: %.2f km | Travelled: %.2f km | Duration: %s",
+                            distKm, accumulatedTravelledKm, durText));
+                        break;
+                    }
+                }
+            } catch (Exception e) {
+                Log.d(TAG, "Backend attempt to " + endpoint + " failed: " + e.getMessage());
+            }
+        }
+
+        long now = System.currentTimeMillis();
+
+        if (backendSuccess) {
+            currentRemainingRoadKm = distKm;
+            currentDurationMin = durMin;
+            currentDurationText = durText;
+            currentRouteType = routeType;
+            lastNetworkQueryTime = now;
+            lastNetworkQueryTravelledKm = accumulatedTravelledKm;
+            lastNetworkQueryRoadKm = distKm;
+            lastNetworkQueryLat = curLat;
+            lastNetworkQueryLng = curLng;
+            if (initialTotalRoadKm <= 0.0) {
+                initialTotalRoadKm = distKm + accumulatedTravelledKm;
+            }
+        } else {
+            // Offline Fallback: Haversine distance with 1.25x road curvature factor
+            double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
+            distKm = Math.round(straightKm * 1.25 * 100.0) / 100.0;
+            durMin = Math.round(Math.max(1.0, (distKm / 40.0) * 60.0) * 10.0) / 10.0;
+            durText = (int) Math.round(durMin) + " min";
+            routeType = "straight_line";
+
+            currentRemainingRoadKm = distKm;
+            currentDurationMin = durMin;
+            currentDurationText = durText;
+            currentRouteType = routeType;
+            lastNetworkQueryTime = now;
+            lastNetworkQueryTravelledKm = accumulatedTravelledKm;
+            lastNetworkQueryRoadKm = distKm;
+            lastNetworkQueryLat = curLat;
+            lastNetworkQueryLng = curLng;
+            if (initialTotalRoadKm <= 0.0) {
+                initialTotalRoadKm = distKm + accumulatedTravelledKm;
+            }
+            Log.i(TAG, String.format(Locale.US,
+                "Offline Fallback: Straight=%.2f km, EstRoad=%.2f km", straightKm, distKm));
+        }
+
+        isQueryingBackend = false;
+
+        updateSnapshotAndNotification();
+        checkAndTriggerAlarm();
+    }
+
+    private void checkAndTriggerAlarm() {
+        if (currentRemainingRoadKm > 0 && currentRemainingRoadKm <= alertDistanceKm && !hasAlarmTriggered) {
+            hasAlarmTriggered = true;
+            Log.i(TAG, String.format(Locale.US,
+                "DESTINATION REACHED! Distance %.2f km <= Threshold %.1f km. Triggering AlarmPlayer!",
+                currentRemainingRoadKm, alertDistanceKm));
+
+            AlarmPlayer.getInstance(getApplicationContext()).startAlarm("transit", false);
+            postAlarmNotification(destName, currentRemainingRoadKm, alertDistanceKm);
+            updateSnapshotAndNotification();
+        }
+    }
+
+    private void updateSnapshotAndNotification() {
+        SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+        String timestampIso = isoFormat.format(new Date(lastFixTimestamp > 0 ? lastFixTimestamp : System.currentTimeMillis()));
+
+        SimpleDateFormat timeFormat = new SimpleDateFormat("h:mm:ss a", Locale.US);
+        String lastUpdateFormatted = timeFormat.format(new Date(lastFixTimestamp > 0 ? lastFixTimestamp : System.currentTimeMillis()));
+
+        // Calculate ETA string
+        String etaText = "";
+        if (currentDurationMin > 0) {
+            long arrivalMillis = System.currentTimeMillis() + (long) (currentDurationMin * 60000L);
+            SimpleDateFormat etaFormat = new SimpleDateFormat("h:mm a", Locale.US);
+            etaText = etaFormat.format(new Date(arrivalMillis));
+        }
+
+        double finalInitialKm = Math.max(initialTotalRoadKm, currentRemainingRoadKm + accumulatedTravelledKm);
+
+        TripSnapshot snapshot = new TripSnapshot(
+            isRunning,
+            curLatitude,
+            curLongitude,
+            curAccuracy,
+            curSpeed,
+            lastFixTimestamp,
+            timestampIso,
+            Math.round(accumulatedTravelledKm * 100.0) / 100.0,
+            Math.round(currentRemainingRoadKm * 100.0) / 100.0,
+            Math.round(finalInitialKm * 100.0) / 100.0,
+            alertDistanceKm,
+            currentDurationMin,
+            currentDurationText,
+            etaText,
+            currentRouteType,
+            hasAlarmTriggered,
+            currentRemainingRoadKm <= alertDistanceKm,
+            lastUpdateFormatted,
+            true
+        );
+
+        latestSnapshot = snapshot;
+
+        // Notify Capacitor plugin and React frontend
+        TripStatusListener listener = statusListener;
+        if (listener != null) {
+            try {
+                listener.onTripStatusUpdate(snapshot);
+            } catch (Exception e) {
+                Log.w(TAG, "statusListener dispatch warning: " + e.getMessage());
+            }
+        }
+
+        // Update persistent Notification on lock screen / status bar
+        String notifTitle = "Arraivo: " + (destName != null && !destName.isEmpty() ? destName : "Trip Active");
+        String notifText = String.format(Locale.US, "%.1f km remaining • %.1f km travelled",
+            Math.max(0.0, currentRemainingRoadKm), accumulatedTravelledKm);
+        if (currentDurationText != null && !currentDurationText.isEmpty()) {
+            notifText += " (" + currentDurationText + ")";
+        }
+        updateNotification(notifTitle, notifText);
+    }
+
+    private double calculateHaversineKm(double lat1, double lon1, double lat2, double lon2) {
+        if (Math.abs(lat1 - lat2) < 0.00005 && Math.abs(lon1 - lon2) < 0.00005) {
+            return 0.0;
+        }
+        final double R = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2.0) * Math.sin(dLat / 2.0) +
+                   Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) *
+                   Math.sin(dLon / 2.0) * Math.sin(dLon / 2.0);
+        double c = 2.0 * Math.atan2(Math.sqrt(Math.min(1.0, Math.max(0.0, a))),
+                                    Math.sqrt(Math.max(0.0, 1.0 - a)));
+        return Math.round(R * c * 100.0) / 100.0;
     }
 
     private void enterForeground(String title, String text) {
@@ -112,7 +733,7 @@ public class TripTrackingService extends Service {
             isRunning = true;
             Log.d(TAG, "enterForeground: successfully started foreground service");
         } catch (SecurityException secEx) {
-            Log.e(TAG, "SecurityException starting foreground with location type; falling back: " + secEx.getMessage());
+            Log.e(TAG, "SecurityException starting foreground with location type: " + secEx.getMessage());
             try {
                 startForeground(NOTIFICATION_ID, notification);
                 isRunning = true;
@@ -138,7 +759,6 @@ public class TripTrackingService extends Service {
 
     public void updateNotification(String title, String text) {
         if (!isRunning) {
-            Log.d(TAG, "updateNotification called but service is not running; promoting to foreground");
             enterForeground(title, text);
             return;
         }
@@ -148,7 +768,6 @@ public class TripTrackingService extends Service {
             NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
                 manager.notify(NOTIFICATION_ID, notification);
-                Log.d(TAG, "updateNotification: notification updated successfully");
             }
         } catch (Exception e) {
             Log.w(TAG, "updateNotification failed: " + e.getMessage());
@@ -169,6 +788,44 @@ public class TripTrackingService extends Service {
             } catch (Exception e) {
                 Log.w(TAG, "updateActiveNotification static update failed: " + e.getMessage());
             }
+        }
+    }
+
+    private void postAlarmNotification(String destination, double currentDistKm, double thresholdKm) {
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+
+            Intent launchIntent = new Intent(this, MainActivity.class);
+            launchIntent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent pendingIntent = PendingIntent.getActivity(
+                this,
+                1,
+                launchIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT
+            );
+
+            String title = "DESTINATION REACHED: " + destination;
+            String text = String.format(Locale.US, "Wake up! You are %.1f km from %s (Alarm threshold: %.1f km)",
+                currentDistKm, destination, thresholdKm);
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, ALARM_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_stat_trip)
+                .setContentIntent(pendingIntent)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(false)
+                .setOngoing(true);
+
+            manager.notify(ALARM_NOTIFICATION_ID, builder.build());
+            Log.i(TAG, "High-priority alarm notification posted to lock screen");
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to post alarm notification: " + e.getMessage());
         }
     }
 
@@ -201,12 +858,20 @@ public class TripTrackingService extends Service {
     }
 
     private void stopForegroundService() {
-        Log.d(TAG, "stopForegroundService: stopping foreground mode and service");
+        Log.i(TAG, "stopForegroundService: Stopping native trip tracking and foreground mode");
         isRunning = false;
+        stopNativeLocationUpdates();
         releaseWakeLock();
 
         try {
             AlarmPlayer.getInstance(this).stopAlarm();
+        } catch (Exception ignored) {}
+
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(ALARM_NOTIFICATION_ID);
+            }
         } catch (Exception ignored) {}
 
         try {
@@ -225,10 +890,14 @@ public class TripTrackingService extends Service {
 
     @Override
     public void onDestroy() {
-        Log.d(TAG, "onDestroy invoked");
+        Log.i(TAG, "onDestroy invoked");
         isRunning = false;
         activeInstance = null;
+        stopNativeLocationUpdates();
         releaseWakeLock();
+        if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
+            backgroundExecutor.shutdown();
+        }
         try {
             AlarmPlayer.getInstance(this).stopAlarm();
         } catch (Exception ignored) {}
@@ -240,8 +909,11 @@ public class TripTrackingService extends Service {
         return null;
     }
 
-    private void createNotificationChannel() {
+    private void createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null) return;
+
             try {
                 NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
@@ -252,13 +924,25 @@ public class TripTrackingService extends Service {
                 channel.setShowBadge(false);
                 channel.enableLights(false);
                 channel.enableVibration(false);
-
-                NotificationManager manager = getSystemService(NotificationManager.class);
-                if (manager != null) {
-                    manager.createNotificationChannel(channel);
-                }
+                manager.createNotificationChannel(channel);
             } catch (Exception e) {
-                Log.e(TAG, "Failed to create notification channel: " + e.getMessage(), e);
+                Log.e(TAG, "Failed to create trip tracking notification channel: " + e.getMessage());
+            }
+
+            try {
+                NotificationChannel alarmChannel = new NotificationChannel(
+                    ALARM_CHANNEL_ID,
+                    "Arrivo Destination Alarm",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                alarmChannel.setDescription("Alerts you when you reach your destination wake-up threshold");
+                alarmChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                alarmChannel.setShowBadge(true);
+                alarmChannel.enableLights(true);
+                alarmChannel.enableVibration(true);
+                manager.createNotificationChannel(alarmChannel);
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to create alarm notification channel: " + e.getMessage());
             }
         }
     }
