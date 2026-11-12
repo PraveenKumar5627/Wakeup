@@ -1,6 +1,7 @@
 package com.Praveen.Arrivo;
 
 import android.Manifest;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -8,6 +9,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
@@ -67,6 +69,8 @@ public class TripTrackingService extends Service {
     public static final String ACTION_START = "ACTION_START";
     public static final String ACTION_STOP = "ACTION_STOP";
     public static final String ACTION_UPDATE = "ACTION_UPDATE";
+    public static final String ACTION_STOP_ALARM = "com.Praveen.Arrivo.ACTION_STOP_ALARM";
+    public static final String ACTION_RESTART_AFTER_TASK_REMOVED = "com.Praveen.Arrivo.ACTION_RESTART_AFTER_TASK_REMOVED";
 
     public static final String EXTRA_TITLE = "EXTRA_TITLE";
     public static final String EXTRA_TEXT = "EXTRA_TEXT";
@@ -115,8 +119,12 @@ public class TripTrackingService extends Service {
         public final String routeType;
         public final boolean alarmFired;
         public final boolean isWithinThreshold;
+        public final boolean lastUpdateFormattedGps;
         public final String lastUpdateFormatted;
         public final boolean gpsActive;
+        public final double destLat;
+        public final double destLng;
+        public final String destName;
 
         public TripSnapshot(
             boolean isRunning, double latitude, double longitude, float accuracy,
@@ -124,7 +132,7 @@ public class TripTrackingService extends Service {
             double remainingDistanceKm, double initialDistanceKm, double alertDistanceKm,
             double durationMin, String durationText, String etaText, String routeType,
             boolean alarmFired, boolean isWithinThreshold, String lastUpdateFormatted,
-            boolean gpsActive
+            boolean gpsActive, double destLat, double destLng, String destName
         ) {
             this.isRunning = isRunning;
             this.latitude = latitude;
@@ -143,13 +151,31 @@ public class TripTrackingService extends Service {
             this.routeType = routeType;
             this.alarmFired = alarmFired;
             this.isWithinThreshold = isWithinThreshold;
+            this.lastUpdateFormattedGps = gpsActive;
             this.lastUpdateFormatted = lastUpdateFormatted;
             this.gpsActive = gpsActive;
+            this.destLat = destLat;
+            this.destLng = destLng;
+            this.destName = destName != null ? destName : "Destination";
+        }
+
+        public TripSnapshot(
+            boolean isRunning, double latitude, double longitude, float accuracy,
+            float speed, long timestamp, String timestampIso, double travelledDistanceKm,
+            double remainingDistanceKm, double initialDistanceKm, double alertDistanceKm,
+            double durationMin, String durationText, String etaText, String routeType,
+            boolean alarmFired, boolean isWithinThreshold, String lastUpdateFormatted,
+            boolean gpsActive
+        ) {
+            this(isRunning, latitude, longitude, accuracy, speed, timestamp, timestampIso,
+                 travelledDistanceKm, remainingDistanceKm, initialDistanceKm, alertDistanceKm,
+                 durationMin, durationText, etaText, routeType, alarmFired, isWithinThreshold,
+                 lastUpdateFormatted, gpsActive, 0.0, 0.0, "Destination");
         }
     }
 
     private static volatile TripSnapshot latestSnapshot = new TripSnapshot(
-        false, 0.0, 0.0, 0.0f, 0.0f, 0L, "", 0.0, 0.0, 0.0, 3.0, 0.0, "", "", "road", false, false, "Not started", false
+        false, 0.0, 0.0, 0.0f, 0.0f, 0L, "", 0.0, 0.0, 0.0, 3.0, 0.0, "", "", "road", false, false, "Not started", false, 0.0, 0.0, "Destination"
     );
 
     public static TripSnapshot getLatestSnapshot() {
@@ -231,25 +257,72 @@ public class TripTrackingService extends Service {
         enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
     }
 
+    // SharedPreferences Persistence Keys
+    private static final String PREFS_NAME = "arraivo_trip_tracking_prefs";
+    private static final String KEY_IS_ACTIVE = "key_is_active";
+    private static final String KEY_DEST_LAT = "key_dest_lat";
+    private static final String KEY_DEST_LNG = "key_dest_lng";
+    private static final String KEY_DEST_NAME = "key_dest_name";
+    private static final String KEY_ALERT_DIST = "key_alert_dist";
+    private static final String KEY_START_LAT = "key_start_lat";
+    private static final String KEY_START_LNG = "key_start_lng";
+    private static final String KEY_BACKEND_URL = "key_backend_url";
+    private static final String KEY_ACCUMULATED_TRAVELLED_KM = "key_accumulated_travelled_km";
+    private static final String KEY_REMAINING_ROAD_KM = "key_remaining_road_km";
+    private static final String KEY_INITIAL_ROAD_KM = "key_initial_road_km";
+    private static final String KEY_DURATION_MIN = "key_duration_min";
+    private static final String KEY_DURATION_TEXT = "key_duration_text";
+    private static final String KEY_ALARM_FIRED = "key_alarm_fired";
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        Log.d(TAG, "onStartCommand invoked with startId: " + startId);
+        Log.d(TAG, "onStartCommand invoked with startId: " + startId + ", intent: " + intent);
 
-        if (intent == null) {
-            if (!isRunning) {
-                enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
-            }
-            return START_NOT_STICKY;
+        // 1. Notification action to stop alarm sound without reopening app
+        if (intent != null && ACTION_STOP_ALARM.equals(intent.getAction())) {
+            Log.i(TAG, "onStartCommand: ACTION_STOP_ALARM received from notification");
+            try {
+                AlarmPlayer.getInstance(this).stopAlarm();
+            } catch (Exception ignored) {}
+            try {
+                NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) {
+                    manager.cancel(ALARM_NOTIFICATION_ID);
+                }
+            } catch (Exception ignored) {}
+            updateNotification("Arraivo: " + (destName != null ? destName : "Trip"), "Alarm stopped • Destination reached");
+            return START_STICKY;
         }
 
-        String action = intent.getAction();
-        Log.d(TAG, "onStartCommand action: " + action);
-
-        if (ACTION_STOP.equals(action)) {
+        // 2. Explicit stop request from user
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopForegroundService();
             return START_NOT_STICKY;
         }
 
+        // 3. Service restoration after process recreation or swipe away watchdog trigger
+        if (intent == null || ACTION_RESTART_AFTER_TASK_REMOVED.equals(intent.getAction())) {
+            Log.i(TAG, "onStartCommand: Service restart triggered (intent=" + (intent != null ? intent.getAction() : "null") + ")");
+            boolean restored = restoreTripStateFromPreferences();
+            if (restored) {
+                Log.i(TAG, "Restored active trip successfully. Resuming continuous GPS tracking.");
+                enterForeground("Arraivo: " + (destName != null ? destName : "Trip Active"),
+                    String.format(Locale.US, "%.1f km remaining • Running in background", Math.max(0.0, currentRemainingRoadKm)));
+                acquireWakeLock();
+                startNativeLocationUpdates();
+                if (hasAlarmTriggered) {
+                    AlarmPlayer.getInstance(getApplicationContext()).startAlarm("transit", false);
+                    postAlarmNotification(destName, calculateHaversineKm(curLatitude, curLongitude, destLat, destLng), alertDistanceKm);
+                }
+                return START_STICKY;
+            } else {
+                Log.i(TAG, "No active trip found in preferences. Stopping service.");
+                stopForegroundService();
+                return START_NOT_STICKY;
+            }
+        }
+
+        // 4. Standard ACTION_START or trip parameter configuration
         String title = intent.getStringExtra(EXTRA_TITLE);
         String text = intent.getStringExtra(EXTRA_TEXT);
         if (title == null || title.trim().isEmpty()) title = DEFAULT_TITLE;
@@ -274,6 +347,7 @@ public class TripTrackingService extends Service {
             }
 
             resetTripMetrics();
+            saveTripStateToPreferences();
             Log.i(TAG, String.format(Locale.US,
                 "Configured Trip: Dest=%s (%.6f, %.6f), AlertThreshold=%.1f km, Backend=%s",
                 destName, destLat, destLng, alertDistanceKm, backendUrl));
@@ -287,8 +361,144 @@ public class TripTrackingService extends Service {
 
         acquireWakeLock();
         startNativeLocationUpdates();
+        saveTripStateToPreferences();
 
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        Log.i(TAG, "onTaskRemoved: Arraivo application removed from Recent Apps (swipe-away)!");
+        if (isRunning) {
+            saveTripStateToPreferences();
+            updateNotification("Arraivo: " + (destName != null && !destName.isEmpty() ? destName : "Trip Active"),
+                String.format(Locale.US, "%.1f km remaining • Running in background", Math.max(0.0, currentRemainingRoadKm)));
+            scheduleWatchdogRestart();
+        }
+    }
+
+    private void scheduleWatchdogRestart() {
+        try {
+            Intent restartIntent = new Intent(getApplicationContext(), TripTrackingService.class);
+            restartIntent.setAction(ACTION_RESTART_AFTER_TASK_REMOVED);
+            restartIntent.setPackage(getPackageName());
+            PendingIntent pendingIntent = PendingIntent.getForegroundService(
+                getApplicationContext(),
+                101,
+                restartIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT
+            );
+            AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager != null) {
+                long triggerAt = System.currentTimeMillis() + 1500;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+                } else {
+                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+                }
+                Log.i(TAG, "Watchdog restart scheduled in 1.5s via AlarmManager");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to schedule watchdog restart: " + e.getMessage());
+        }
+    }
+
+    private void cancelWatchdogRestart() {
+        try {
+            Intent restartIntent = new Intent(getApplicationContext(), TripTrackingService.class);
+            restartIntent.setAction(ACTION_RESTART_AFTER_TASK_REMOVED);
+            restartIntent.setPackage(getPackageName());
+            PendingIntent pendingIntent = PendingIntent.getForegroundService(
+                getApplicationContext(),
+                101,
+                restartIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_NO_CREATE
+                    : PendingIntent.FLAG_NO_CREATE
+            );
+            if (pendingIntent != null) {
+                AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                if (alarmManager != null) {
+                    alarmManager.cancel(pendingIntent);
+                }
+                pendingIntent.cancel();
+                Log.d(TAG, "Watchdog restart cancelled");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void saveTripStateToPreferences() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences.Editor editor = prefs.edit();
+            editor.putBoolean(KEY_IS_ACTIVE, isRunning);
+            editor.putFloat(KEY_DEST_LAT, (float) destLat);
+            editor.putFloat(KEY_DEST_LNG, (float) destLng);
+            editor.putString(KEY_DEST_NAME, destName);
+            editor.putFloat(KEY_ALERT_DIST, (float) alertDistanceKm);
+            if (startLat != null) editor.putFloat(KEY_START_LAT, startLat.floatValue());
+            if (startLng != null) editor.putFloat(KEY_START_LNG, startLng.floatValue());
+            editor.putString(KEY_BACKEND_URL, backendUrl);
+            editor.putFloat(KEY_ACCUMULATED_TRAVELLED_KM, (float) accumulatedTravelledKm);
+            editor.putFloat(KEY_REMAINING_ROAD_KM, (float) currentRemainingRoadKm);
+            editor.putFloat(KEY_INITIAL_ROAD_KM, (float) initialTotalRoadKm);
+            editor.putFloat(KEY_DURATION_MIN, (float) currentDurationMin);
+            editor.putString(KEY_DURATION_TEXT, currentDurationText != null ? currentDurationText : "");
+            editor.putBoolean(KEY_ALARM_FIRED, hasAlarmTriggered);
+            editor.apply();
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to save trip state to SharedPreferences: " + e.getMessage());
+        }
+    }
+
+    private boolean restoreTripStateFromPreferences() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            boolean active = prefs.getBoolean(KEY_IS_ACTIVE, false);
+            if (!active) {
+                return false;
+            }
+
+            destLat = prefs.getFloat(KEY_DEST_LAT, 0.0f);
+            destLng = prefs.getFloat(KEY_DEST_LNG, 0.0f);
+            destName = prefs.getString(KEY_DEST_NAME, "Destination");
+            alertDistanceKm = prefs.getFloat(KEY_ALERT_DIST, 3.0f);
+            if (prefs.contains(KEY_START_LAT)) {
+                startLat = (double) prefs.getFloat(KEY_START_LAT, 0.0f);
+            }
+            if (prefs.contains(KEY_START_LNG)) {
+                startLng = (double) prefs.getFloat(KEY_START_LNG, 0.0f);
+            }
+            backendUrl = prefs.getString(KEY_BACKEND_URL, "http://10.0.2.2:8000");
+            accumulatedTravelledKm = prefs.getFloat(KEY_ACCUMULATED_TRAVELLED_KM, 0.0f);
+            currentRemainingRoadKm = prefs.getFloat(KEY_REMAINING_ROAD_KM, -1.0f);
+            initialTotalRoadKm = prefs.getFloat(KEY_INITIAL_ROAD_KM, 0.0f);
+            currentDurationMin = prefs.getFloat(KEY_DURATION_MIN, 0.0f);
+            currentDurationText = prefs.getString(KEY_DURATION_TEXT, "");
+            hasAlarmTriggered = prefs.getBoolean(KEY_ALARM_FIRED, false);
+
+            Log.i(TAG, String.format(Locale.US,
+                "Restored trip from SharedPreferences: Dest=%s (%.6f, %.6f), Alert=%.1f km, Travelled=%.2f km, AlarmFired=%b",
+                destName, destLat, destLng, alertDistanceKm, accumulatedTravelledKm, hasAlarmTriggered));
+
+            return (Math.abs(destLat) > 0.0001 || Math.abs(destLng) > 0.0001);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to restore trip state from SharedPreferences: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void clearTripStateFromPreferences() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().clear().apply();
+            Log.d(TAG, "Trip state cleared from SharedPreferences");
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to clear trip state: " + e.getMessage());
+        }
     }
 
     private void resetTripMetrics() {
@@ -684,10 +894,14 @@ public class TripTrackingService extends Service {
             hasAlarmTriggered,
             calculateHaversineKm(curLatitude, curLongitude, destLat, destLng) <= alertDistanceKm,
             lastUpdateFormatted,
-            true
+            true,
+            destLat,
+            destLng,
+            destName
         );
 
         latestSnapshot = snapshot;
+        saveTripStateToPreferences();
 
         // Notify Capacitor plugin and React frontend
         TripStatusListener listener = statusListener;
@@ -816,6 +1030,17 @@ public class TripTrackingService extends Service {
                     : PendingIntent.FLAG_UPDATE_CURRENT
             );
 
+            Intent stopAlarmIntent = new Intent(this, TripTrackingService.class);
+            stopAlarmIntent.setAction(ACTION_STOP_ALARM);
+            PendingIntent stopAlarmPendingIntent = PendingIntent.getService(
+                this,
+                2,
+                stopAlarmIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT
+            );
+
             String title = "DESTINATION REACHED: " + destination;
             String text = String.format(Locale.US, "Wake up! You are %.1f km from %s (Alarm threshold: %.1f km)",
                 currentDistKm, destination, thresholdKm);
@@ -829,10 +1054,11 @@ public class TripTrackingService extends Service {
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(false)
-                .setOngoing(true);
+                .setOngoing(true)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Alarm", stopAlarmPendingIntent);
 
             manager.notify(ALARM_NOTIFICATION_ID, builder.build());
-            Log.i(TAG, "High-priority alarm notification posted to lock screen");
+            Log.i(TAG, "High-priority alarm notification posted to lock screen with interactive Stop Alarm action");
         } catch (Exception e) {
             Log.w(TAG, "Failed to post alarm notification: " + e.getMessage());
         }
@@ -868,6 +1094,8 @@ public class TripTrackingService extends Service {
 
     private void stopForegroundService() {
         Log.i(TAG, "stopForegroundService: Stopping native trip tracking and foreground mode");
+        cancelWatchdogRestart();
+        clearTripStateFromPreferences();
         isRunning = false;
         stopNativeLocationUpdates();
         releaseWakeLock();

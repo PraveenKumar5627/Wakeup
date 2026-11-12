@@ -50,6 +50,7 @@
             android:name=".TripTrackingService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="location" />
     </application>
 
@@ -63,6 +64,11 @@
 
     <!-- Required for accurate GPS on Android 12+ -->
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+
+    <!-- Exact Alarm permissions for background alarm trigger & watchdog survival across task removal -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Native Background Location Tracking & Notification Permissions -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

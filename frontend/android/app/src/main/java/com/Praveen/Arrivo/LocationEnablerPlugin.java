@@ -123,7 +123,26 @@ public class LocationEnablerPlugin extends Plugin {
         ret.put("isWithinThreshold", s.isWithinThreshold);
         ret.put("lastUpdateFormatted", s.lastUpdateFormatted);
         ret.put("gpsActive", s.gpsActive);
+        ret.put("destLat", s.destLat);
+        ret.put("destLng", s.destLng);
+        ret.put("destName", s.destName);
         return ret;
+    }
+
+    @PluginMethod
+    public void stopAlarm(PluginCall call) {
+        try {
+            AlarmPlayer.getInstance(getContext()).stopAlarm();
+            android.app.NotificationManager manager = (android.app.NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(TripTrackingService.ALARM_NOTIFICATION_ID);
+            }
+            JSObject ret = new JSObject();
+            ret.put("stopped", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Could not stop alarm: " + e.getMessage());
+        }
     }
 
     @PluginMethod

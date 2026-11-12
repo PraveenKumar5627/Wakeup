@@ -70,17 +70,7 @@ export default function App() {
     }
   }, []);
 
-  // ── Splash Screen & Welcome Navigation Handlers ───────────────────────────
-  const handleSplashFinish = useCallback(() => {
-    const saved = getSavedUsername();
-    if (saved) {
-      setUserName(saved);
-      setCurrentScreen('home');
-    } else {
-      setCurrentScreen('welcome');
-    }
-  }, []);
-
+  // ── Welcome Navigation Handler ──────────────────────────────────────────
   const handleWelcomeComplete = useCallback((savedName) => {
     setUserName(savedName);
     setCurrentScreen('home');
@@ -219,33 +209,141 @@ export default function App() {
     };
   }, [isTripActive]);
 
-  // ── Native Background Trip Resume Synchronization ────────────────────────
+  // ── Native Background Trip Restoration & Resume Synchronization ─────────
+  const restoreActiveTripIfRunning = useCallback(async () => {
+    if (isNative && LocationEnabler && typeof LocationEnabler.getLatestTripStatus === 'function') {
+      try {
+        const status = await LocationEnabler.getLatestTripStatus();
+        if (status && status.isRunning && status.destLat && status.destLng) {
+          console.log('[App] Restoring active trip from native background service:', status);
+          const restoredDest = {
+            name: status.destName || 'Destination',
+            city: 'Active Trip',
+            lat: Number(status.destLat),
+            lng: Number(status.destLng),
+          };
+          setDestination(restoredDest);
+          const alertDist = Number(status.alertDistanceKm) || 3.0;
+          setAlertDistanceKm(alertDist);
+          if (status.remainingDistanceKm != null && status.remainingDistanceKm >= 0) {
+            setRemainingDistanceKm(Number(status.remainingDistanceKm));
+          }
+          if (status.travelledDistanceKm != null) {
+            setTravelledDistanceKm(Number(status.travelledDistanceKm));
+          }
+          if (status.initialDistanceKm && status.initialDistanceKm > 0) {
+            setInitialDistanceKm(Number(status.initialDistanceKm));
+          }
+          if (status.durationText || status.durationMin) {
+            setRouteDetails({
+              routeType: status.routeType || 'road',
+              durationText: status.durationText || `${Math.round(status.durationMin)} min`,
+              durationMin: status.durationMin || Math.round((status.remainingDistanceKm || 1) * 2.2),
+              straightLineKm: null,
+            });
+          }
+          setIsTripActive(true);
+          setActiveTab('map');
+
+          if (status.alarmFired) {
+            alarmFiredRef.current = true;
+            setIsAlarmActive(true);
+            alarmAudio.startAlarm();
+            setCurrentScreen('alarm');
+          } else {
+            setCurrentScreen('active_trip');
+          }
+
+          // Re-attach live 5-second GPS updates
+          startWatch(
+            (update) => {
+              setGpsError(null);
+              if (update && update.remainingDistanceKm != null && update.travelledDistanceKm != null && update.remainingDistanceKm >= 0) {
+                setRemainingDistanceKm(update.remainingDistanceKm);
+                setTravelledDistanceKm(update.travelledDistanceKm);
+                if (update.initialDistanceKm && update.initialDistanceKm > 0) {
+                  setInitialDistanceKm((prev) => Math.max(prev || 0, update.initialDistanceKm));
+                }
+                if (update.durationText || update.durationMin) {
+                  setRouteDetails({
+                    routeType: update.routeType || 'road',
+                    durationText: update.durationText || `${Math.round(update.durationMin)} min`,
+                    durationMin: update.durationMin || Math.round(update.remainingDistanceKm * 2.2),
+                    straightLineKm: update.straightLineKm || null,
+                  });
+                }
+                if (update.alarmFired && !alarmFiredRef.current) {
+                  alarmFiredRef.current = true;
+                  setIsAlarmActive(true);
+                  alarmAudio.startAlarm();
+                  setCurrentScreen('alarm');
+                }
+              }
+            },
+            (msg) => setGpsError(msg),
+            {
+              destLat: status.destLat,
+              destLng: status.destLng,
+              destName: status.destName || 'Destination',
+              alertDistance: alertDist,
+              backendUrl: BACKEND_URL,
+            }
+          );
+          return true;
+        }
+      } catch (err) {
+        console.warn('[App] Error in restoreActiveTripIfRunning:', err);
+      }
+    }
+    return false;
+  }, [isNative, startWatch]);
+
+  // ── Splash Screen Finish Handler ──────────────────────────────────────────
+  const handleSplashFinish = useCallback(async () => {
+    const didRestore = await restoreActiveTripIfRunning();
+    if (didRestore) return;
+
+    const saved = getSavedUsername();
+    if (saved) {
+      setUserName(saved);
+      setCurrentScreen('home');
+    } else {
+      setCurrentScreen('welcome');
+    }
+  }, [restoreActiveTripIfRunning]);
+
   useEffect(() => {
     const handleResumeSync = async () => {
-      if (isTripActive && isNative && LocationEnabler && typeof LocationEnabler.getLatestTripStatus === 'function') {
+      if (isNative && LocationEnabler && typeof LocationEnabler.getLatestTripStatus === 'function') {
         try {
           const status = await LocationEnabler.getLatestTripStatus();
-          if (status && status.isRunning && status.remainingDistanceKm != null && status.remainingDistanceKm >= 0) {
-            setRemainingDistanceKm(status.remainingDistanceKm);
-            if (status.travelledDistanceKm != null) {
-              setTravelledDistanceKm(status.travelledDistanceKm);
+          if (status && status.isRunning) {
+            if (!isTripActive) {
+              await restoreActiveTripIfRunning();
+              return;
             }
-            if (status.initialDistanceKm && status.initialDistanceKm > 0) {
-              setInitialDistanceKm((prev) => Math.max(prev || 0, status.initialDistanceKm));
-            }
-            if (status.durationText || status.durationMin) {
-              setRouteDetails({
-                routeType: status.routeType || 'road',
-                durationText: status.durationText || `${Math.round(status.durationMin)} min`,
-                durationMin: status.durationMin || Math.round(status.remainingDistanceKm * 2.2),
-                straightLineKm: status.straightLineKm || null,
-              });
-            }
-            if (status.alarmFired && !alarmFiredRef.current) {
-              alarmFiredRef.current = true;
-              setIsAlarmActive(true);
-              alarmAudio.startAlarm();
-              setCurrentScreen('alarm');
+            if (status.remainingDistanceKm != null && status.remainingDistanceKm >= 0) {
+              setRemainingDistanceKm(status.remainingDistanceKm);
+              if (status.travelledDistanceKm != null) {
+                setTravelledDistanceKm(status.travelledDistanceKm);
+              }
+              if (status.initialDistanceKm && status.initialDistanceKm > 0) {
+                setInitialDistanceKm((prev) => Math.max(prev || 0, status.initialDistanceKm));
+              }
+              if (status.durationText || status.durationMin) {
+                setRouteDetails({
+                  routeType: status.routeType || 'road',
+                  durationText: status.durationText || `${Math.round(status.durationMin)} min`,
+                  durationMin: status.durationMin || Math.round(status.remainingDistanceKm * 2.2),
+                  straightLineKm: status.straightLineKm || null,
+                });
+              }
+              if (status.alarmFired && !alarmFiredRef.current) {
+                alarmFiredRef.current = true;
+                setIsAlarmActive(true);
+                alarmAudio.startAlarm();
+                setCurrentScreen('alarm');
+              }
             }
           }
         } catch (_) {}
@@ -258,7 +356,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleResumeSync);
       window.removeEventListener('focus', handleResumeSync);
     };
-  }, [isTripActive, isNative]);
+  }, [isTripActive, isNative, restoreActiveTripIfRunning]);
 
   // ── Core Distance Evaluation & Real Distance Alarm Engine ────────────────
   const evaluateDistance = useCallback(
@@ -514,6 +612,9 @@ export default function App() {
   // ── Alarm Screen Actions ─────────────────────────────────────────────────
   const handleSnooze = () => {
     alarmAudio.stopAlarm();
+    if (isNative && LocationEnabler && typeof LocationEnabler.stopAlarm === 'function') {
+      LocationEnabler.stopAlarm().catch(() => {});
+    }
     setIsAlarmActive(false);
     // Snooze for 5 minutes (or configured snooze)
     const snoozeMins = Number(localStorage.getItem('arrivo_setting_snooze')) || 5;
@@ -524,6 +625,9 @@ export default function App() {
 
   const handleStopAlarm = () => {
     alarmAudio.stopAlarm();
+    if (isNative && LocationEnabler && typeof LocationEnabler.stopAlarm === 'function') {
+      LocationEnabler.stopAlarm().catch(() => {});
+    }
     setIsAlarmActive(false);
     // Alarm fired state remains true so it does NOT trigger again during this trip!
     // Move to Trip Summary ("Trip Ongoing")
