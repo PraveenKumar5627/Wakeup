@@ -277,6 +277,7 @@ public class TripTrackingService extends Service {
     private volatile double lastNetworkQueryLat = 0.0;
     private volatile double lastNetworkQueryLng = 0.0;
     private volatile boolean isQueryingBackend = false;
+    private final java.util.concurrent.atomic.AtomicLong routeQuerySeq = new java.util.concurrent.atomic.AtomicLong(0);
 
     // Alarm & Lifecycle State
     private volatile boolean hasAlarmTriggered = false;
@@ -930,13 +931,10 @@ public class TripTrackingService extends Service {
             "Native GPS Fix: (%.6f, %.6f) | Accuracy: %.1fm | Travelled: %.2f km",
             curLat, curLng, curAccuracy, accumulatedTravelledKm));
 
-        // 4. Update estimated road distance locally between network queries
-        if (lastNetworkQueryRoadKm > 0) {
-            double distanceSinceLastNetworkQuery = Math.max(0.0, accumulatedTravelledKm - lastNetworkQueryTravelledKm);
-            currentRemainingRoadKm = Math.max(0.0, Math.round((lastNetworkQueryRoadKm - distanceSinceLastNetworkQuery) * 100.0) / 100.0);
-        } else {
+        // 4. Update initial baseline distance estimate if not yet set
+        if (currentRemainingRoadKm < 0) {
             double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
-            currentRemainingRoadKm = Math.round(straightKm * 1.25 * 100.0) / 100.0;
+            currentRemainingRoadKm = Math.round(straightKm * 100.0) / 100.0;
             if (initialTotalRoadKm <= 0.0) initialTotalRoadKm = currentRemainingRoadKm;
         }
 
@@ -944,53 +942,37 @@ public class TripTrackingService extends Service {
         updateSnapshotAndNotification();
         checkAndTriggerAlarm();
 
-        // 5. Determine if we should query the network routing API or use throttled estimation
-        boolean shouldQueryRouteNetwork = false;
-        if (lastNetworkQueryTime == 0L) {
-            // First fix: immediate route query
-            shouldQueryRouteNetwork = true;
-        } else {
-            double distSinceLastQueryKm = calculateHaversineKm(lastNetworkQueryLat, lastNetworkQueryLng, curLat, curLng);
-            long elapsedSinceLastQueryMs = now - lastNetworkQueryTime;
-
-            // Recalculate route if user moved >= 150m, or >= 45s elapsed with >= 30m movement,
-            // or approaching alert threshold (remaining road <= 1.5x threshold) with >= 60m movement
-            if (distSinceLastQueryKm >= 0.15) {
-                shouldQueryRouteNetwork = true;
-            } else if (elapsedSinceLastQueryMs >= 45000L && distSinceLastQueryKm >= 0.03) {
-                shouldQueryRouteNetwork = true;
-            } else if (currentRemainingRoadKm > 0 && currentRemainingRoadKm <= (alertDistanceKm * 1.5) && distSinceLastQueryKm >= 0.06) {
-                shouldQueryRouteNetwork = true;
-            }
-        }
-
-        // Dispatch background network route query if eligible and not already busy
-        if (shouldQueryRouteNetwork && !isQueryingBackend) {
-            if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
-                backgroundExecutor.execute(() -> queryBackendRouteAndEvaluate(curLat, curLng));
-            }
+        // 5. Dispatch live road distance recalculation on every 5s GPS fix using latest coordinates
+        long currentSeq = routeQuerySeq.incrementAndGet();
+        if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
+            backgroundExecutor.execute(() -> queryBackendRouteAndEvaluate(curLat, curLng, currentSeq));
         }
     }
 
     /**
-     * Dispatches an asynchronous HTTP POST to the backend /calculate-distance or /api/trip/update-location.
+     * Dispatches an asynchronous HTTP POST to the backend /calculate-distance or direct OSRM fallback.
+     * Guaranteed to use the user's latest GPS fix and discards any stale in-flight response.
      */
-    private void queryBackendRouteAndEvaluate(double curLat, double curLng) {
+    private void queryBackendRouteAndEvaluate(double curLat, double curLng, long currentSeq) {
         if (Math.abs(destLat) < 0.0001 && Math.abs(destLng) < 0.0001) return;
 
-        isQueryingBackend = true;
         double distKm = -1.0;
         boolean alert = false;
         double durMin = 0.0;
         String durText = "";
         String routeType = "road";
-        boolean backendSuccess = false;
+        boolean routeFound = false;
 
-        String[] candidateUrls = new String[] {
-            backendUrl,
-            "http://10.0.2.2:8000",
-            "http://localhost:8000"
-        };
+        // Try candidate backend URLs. On Android emulator, 10.0.2.2 points to host PC.
+        java.util.List<String> candidateUrls = new java.util.ArrayList<>();
+        if (backendUrl != null && !backendUrl.trim().isEmpty() && !backendUrl.contains("localhost") && !backendUrl.contains("127.0.0.1")) {
+            candidateUrls.add(backendUrl);
+        }
+        candidateUrls.add("http://10.0.2.2:8000");
+        candidateUrls.add("http://localhost:8000");
+        if (backendUrl != null && !candidateUrls.contains(backendUrl)) {
+            candidateUrls.add(backendUrl);
+        }
 
         for (String baseUrl : candidateUrls) {
             if (baseUrl == null || baseUrl.trim().isEmpty()) continue;
@@ -1016,8 +998,8 @@ public class TripTrackingService extends Service {
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                 conn.setRequestProperty("Accept", "application/json");
-                conn.setConnectTimeout(3000);
-                conn.setReadTimeout(3000);
+                conn.setConnectTimeout(2500);
+                conn.setReadTimeout(2500);
                 conn.setDoOutput(true);
 
                 try (OutputStream os = conn.getOutputStream()) {
@@ -1044,10 +1026,10 @@ public class TripTrackingService extends Service {
                         if (jsonResponse.has("route_type") && !jsonResponse.isNull("route_type")) {
                             routeType = jsonResponse.getString("route_type");
                         }
-                        backendSuccess = true;
+                        routeFound = true;
                         Log.i(TAG, String.format(Locale.US,
-                            "Backend Distance: %.2f km | Travelled: %.2f km | Duration: %s",
-                            distKm, accumulatedTravelledKm, durText));
+                            "Backend Distance (Seq %d): %.2f km (%s) | Travelled: %.2f km | Duration: %s",
+                            currentSeq, distKm, routeType, accumulatedTravelledKm, durText));
                         break;
                     }
                 }
@@ -1056,46 +1038,86 @@ public class TripTrackingService extends Service {
             }
         }
 
-        long now = System.currentTimeMillis();
+        // Direct OSRM fallback if backend is unreachable
+        if (!routeFound) {
+            String[] osrmMirrors = new String[] {
+                String.format(Locale.US, "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=false",
+                    curLng, curLat, destLng, destLat),
+                String.format(Locale.US, "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=false",
+                    curLng, curLat, destLng, destLat)
+            };
 
-        if (backendSuccess) {
-            currentRemainingRoadKm = distKm;
-            currentDurationMin = durMin;
-            currentDurationText = durText;
-            currentRouteType = routeType;
-            lastNetworkQueryTime = now;
-            lastNetworkQueryTravelledKm = accumulatedTravelledKm;
-            lastNetworkQueryRoadKm = distKm;
-            lastNetworkQueryLat = curLat;
-            lastNetworkQueryLng = curLng;
-            if (initialTotalRoadKm <= 0.0) {
-                initialTotalRoadKm = distKm + accumulatedTravelledKm;
-            }
-        } else {
-            // Offline Fallback: Haversine distance with 1.25x road curvature factor
-            double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
-            distKm = Math.round(straightKm * 1.25 * 100.0) / 100.0;
-            durMin = Math.round(Math.max(1.0, (distKm / 40.0) * 60.0) * 10.0) / 10.0;
-            durText = (int) Math.round(durMin) + " min";
-            routeType = "straight_line";
+            for (String osrmUrl : osrmMirrors) {
+                try {
+                    URL url = new URL(osrmUrl);
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("User-Agent", "TravelDestinationAlarm/2.0 (Android Client; GPS Navigation)");
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setConnectTimeout(3000);
+                    conn.setReadTimeout(3000);
 
-            currentRemainingRoadKm = distKm;
-            currentDurationMin = durMin;
-            currentDurationText = durText;
-            currentRouteType = routeType;
-            lastNetworkQueryTime = now;
-            lastNetworkQueryTravelledKm = accumulatedTravelledKm;
-            lastNetworkQueryRoadKm = distKm;
-            lastNetworkQueryLat = curLat;
-            lastNetworkQueryLng = curLng;
-            if (initialTotalRoadKm <= 0.0) {
-                initialTotalRoadKm = distKm + accumulatedTravelledKm;
+                    int code = conn.getResponseCode();
+                    if (code == 200) {
+                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                            StringBuilder sb = new StringBuilder();
+                            String line;
+                            while ((line = reader.readLine()) != null) sb.append(line);
+                            JSONObject data = new JSONObject(sb.toString());
+                            if ("Ok".equals(data.optString("code")) && data.has("routes") && data.getJSONArray("routes").length() > 0) {
+                                JSONObject primary = data.getJSONArray("routes").getJSONObject(0);
+                                double meters = primary.getDouble("distance");
+                                distKm = Math.round((meters / 1000.0) * 100.0) / 100.0;
+                                double sec = primary.optDouble("duration", 0.0);
+                                durMin = Math.round((sec / 60.0) * 10.0) / 10.0;
+                                int totalMins = (int) Math.round(durMin);
+                                durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
+                                routeType = "road";
+                                routeFound = true;
+                                Log.i(TAG, String.format(Locale.US,
+                                    "Direct OSRM Distance (Seq %d): %.2f km (road) | Duration: %s",
+                                    currentSeq, distKm, durText));
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception osrmEx) {
+                    Log.d(TAG, "Direct OSRM fallback error: " + osrmEx.getMessage());
+                }
             }
-            Log.i(TAG, String.format(Locale.US,
-                "Offline Fallback: Straight=%.2f km, EstRoad=%.2f km", straightKm, distKm));
         }
 
-        isQueryingBackend = false;
+        // Complete offline fallback: Straight-line Haversine distance
+        if (!routeFound) {
+            double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
+            distKm = Math.round(straightKm * 100.0) / 100.0;
+            durMin = Math.round(Math.max(1.0, (distKm / 45.0) * 60.0) * 10.0) / 10.0;
+            int totalMins = (int) Math.round(durMin);
+            durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
+            routeType = "straight_line";
+            Log.i(TAG, String.format(Locale.US, "Offline Direct Fallback: %.2f km (straight_line)", distKm));
+        }
+
+        // STALE RESPONSE PROTECTION: Discard response if a newer GPS fix was dispatched while this was computing
+        if (currentSeq < routeQuerySeq.get()) {
+            Log.d(TAG, String.format(Locale.US,
+                "Discarded stale route query response (Seq %d < Latest %d)", currentSeq, routeQuerySeq.get()));
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        currentRemainingRoadKm = distKm;
+        currentDurationMin = durMin;
+        currentDurationText = durText;
+        currentRouteType = routeType;
+        lastNetworkQueryTime = now;
+        lastNetworkQueryTravelledKm = accumulatedTravelledKm;
+        lastNetworkQueryRoadKm = distKm;
+        lastNetworkQueryLat = curLat;
+        lastNetworkQueryLng = curLng;
+        if (initialTotalRoadKm <= 0.0) {
+            initialTotalRoadKm = distKm + accumulatedTravelledKm;
+        }
 
         updateSnapshotAndNotification();
         checkAndTriggerAlarm();
@@ -1119,19 +1141,23 @@ public class TripTrackingService extends Service {
             }
         }
 
-        // Use straight-line Haversine distance (proximity threshold), NOT road distance
-        // The alarm distance is a proximity threshold as specified by the user
+        // Proximity calculation
         double straightLineKm = calculateHaversineKm(curLatitude, curLongitude, destLat, destLng);
 
         // Additional validation: require reasonable GPS accuracy to prevent false alarm triggers
-        boolean isAccuracyAcceptable = (curAccuracy > 0 && curAccuracy <= 100.0f);
-        boolean isWithinThreshold = (straightLineKm > 0 && straightLineKm <= alertDistanceKm);
+        boolean isAccuracyAcceptable = (curAccuracy <= 0 || curAccuracy <= 100.0f);
+
+        // When actual road distance reaches the configured alarm threshold, trigger alarm
+        // (or when straight-line distance reaches threshold as direct proximity fallback)
+        boolean isRoadThresholdReached = (currentRemainingRoadKm > 0 && currentRemainingRoadKm <= alertDistanceKm);
+        boolean isProximityThresholdReached = (straightLineKm > 0 && straightLineKm <= alertDistanceKm);
+        boolean isWithinThreshold = isRoadThresholdReached || isProximityThresholdReached;
 
         if (isWithinThreshold && isAccuracyAcceptable && !hasAlarmTriggered && !isAlarmSilenced) {
             hasAlarmTriggered = true;
             Log.i(TAG, String.format(Locale.US,
-                "DESTINATION REACHED! Straight-line distance %.2f km <= Threshold %.1f km (Road: %.2f km). Triggering AlarmPlayer!",
-                straightLineKm, alertDistanceKm, currentRemainingRoadKm));
+                "DESTINATION REACHED! Road distance %.2f km <= Threshold %.1f km (Straight: %.2f km). Triggering AlarmPlayer!",
+                currentRemainingRoadKm, alertDistanceKm, straightLineKm));
 
             String tone = AlarmPlayer.getSavedTone(getApplicationContext());
             AlarmPlayer.getInstance(getApplicationContext()).startAlarm(tone, false);

@@ -238,8 +238,8 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
 # 5. Road Driving Distance Calculation (OSRM - Matches Google Maps Driving Route)
 # -----------------------------------------------------------------------------
 _ROUTING_CACHE = {}
-_CACHE_TTL_SECONDS = 30.0
-_MAX_CACHE_ENTRIES = 1000
+_CACHE_TTL_SECONDS = 3.0  # Responsive 3s TTL so each 5-second GPS fix recalculates fresh route
+_MAX_CACHE_ENTRIES = 2000
 
 
 def format_duration(duration_minutes: float) -> str:
@@ -260,27 +260,39 @@ def get_road_distance(
     """
     Calculate actual driving/road distance between two points using
     OpenStreetMap OSRM routing engines (matches Google Maps driving route).
-    Uses primary and secondary routing servers, and falls back gracefully to
-    straight-line spherical Haversine distance with estimated road duration
-    if the routing engines are unreachable.
+    Uses primary and secondary routing servers. Validates coordinates and route
+    responses strictly. If routing engines are unreachable or return no route,
+    falls back safely to straight-line spherical Haversine distance with
+    route_type='straight_line', clearly distinguishing fallback from actual road distance.
 
     Returns:
         (distance_km, duration_min, duration_text, route_type)
         where route_type is 'road' or 'straight_line'
     """
-    # If points are virtually identical (< 10 meters apart), return 0.0
-    if abs(lat1 - lat2) < 0.0001 and abs(lon1 - lon2) < 0.0001:
+    # 1. Validate coordinate validity
+    if not (math.isfinite(lat1) and math.isfinite(lon1) and math.isfinite(lat2) and math.isfinite(lon2)):
+        straight = haversine_distance(lat1, lon1, lat2, lon2) if math.isfinite(lat1) and math.isfinite(lon1) else 0.0
+        return straight, None, None, "straight_line"
+
+    if not (-90.0 <= lat1 <= 90.0 and -180.0 <= lon1 <= 180.0 and -90.0 <= lat2 <= 90.0 and -180.0 <= lon2 <= 180.0):
+        straight = haversine_distance(lat1, lon1, lat2, lon2)
+        return straight, None, None, "straight_line"
+
+    # If points are virtually identical (< 15 meters apart), return 0.0
+    if abs(lat1 - lat2) < 0.00015 and abs(lon1 - lon2) < 0.00015:
         return 0.0, 0.0, "0 min", "road"
 
-    # Cache lookup by rounded coordinates (~11m precision for responsive travel tracking)
-    cache_key = (round(lat1, 4), round(lon1, 4), round(lat2, 4), round(lon2, 4))
+    # Cache lookup by 5-decimal coordinates (~1.1m precision) with 3s TTL
+    cache_key = (round(lat1, 5), round(lon1, 5), round(lat2, 5), round(lon2, 5))
     now = time.time()
     if cache_key in _ROUTING_CACHE:
         cached_time, cached_dist, cached_dur, cached_text, cached_type = _ROUTING_CACHE[cache_key]
         if now - cached_time < _CACHE_TTL_SECONDS:
             return cached_dist, cached_dur, cached_text, cached_type
 
-    # List of OSRM routing servers: Primary project-osrm, secondary openstreetmap.de mirror
+    # List of OSRM routing servers:
+    # Query format: /route/v1/driving/{lon1},{lat1};{lon2},{lat2}?overview=false
+    # Must supply (longitude, latitude) in exact order for both origin and destination
     routing_urls = [
         f"https://router.project-osrm.org/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=false",
         f"https://routing.openstreetmap.de/routed-car/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=false",
@@ -295,40 +307,43 @@ def get_road_distance(
                     "Accept": "application/json",
                 },
             )
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
                 if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if data.get("code") == "Ok" and data.get("routes"):
+                    raw_data = resp.read().decode("utf-8")
+                    data = json.loads(raw_data)
+                    if data.get("code") == "Ok" and data.get("routes") and len(data["routes"]) > 0:
                         primary_route = data["routes"][0]
-                        distance_meters = float(primary_route["distance"])
+                        distance_meters = float(primary_route.get("distance", -1.0))
                         duration_seconds = float(primary_route.get("duration", 0.0))
 
-                        distance_km = round(distance_meters / 1000.0, 2)
-                        duration_min = round(duration_seconds / 60.0, 1)
-                        duration_text = format_duration(duration_min)
+                        # Validate distance is non-negative and finite
+                        if math.isfinite(distance_meters) and distance_meters >= 0.0:
+                            distance_km = round(distance_meters / 1000.0, 2)
+                            duration_min = round(max(0.0, duration_seconds) / 60.0, 1)
+                            duration_text = format_duration(duration_min)
 
-                        # Store in cache (prune if exceeds max entries)
-                        if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
-                            cutoff = now - _CACHE_TTL_SECONDS
-                            expired = [k for k, v in _ROUTING_CACHE.items() if v[0] < cutoff]
-                            for k in expired:
-                                _ROUTING_CACHE.pop(k, None)
+                            # Store in cache (prune if exceeds max entries)
                             if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
-                                oldest = sorted(_ROUTING_CACHE.keys(), key=lambda k: _ROUTING_CACHE[k][0])
-                                for k in oldest[: len(oldest) // 5]:
+                                cutoff = now - _CACHE_TTL_SECONDS
+                                expired = [k for k, v in _ROUTING_CACHE.items() if v[0] < cutoff]
+                                for k in expired:
                                     _ROUTING_CACHE.pop(k, None)
+                                if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
+                                    oldest = sorted(_ROUTING_CACHE.keys(), key=lambda k: _ROUTING_CACHE[k][0])
+                                    for k in oldest[: len(oldest) // 5]:
+                                        _ROUTING_CACHE.pop(k, None)
 
-                        _ROUTING_CACHE[cache_key] = (now, distance_km, duration_min, duration_text, "road")
-                        return distance_km, duration_min, duration_text, "road"
+                            _ROUTING_CACHE[cache_key] = (now, distance_km, duration_min, duration_text, "road")
+                            return distance_km, duration_min, duration_text, "road"
         except Exception as exc:
             logging.debug("OSRM routing endpoint %s error: %s", url, exc)
             continue
 
-    # Fallback to straight-line spherical distance with estimated driving duration
+    # Fallback to straight-line spherical distance with estimated duration
+    # IMPORTANT: Clearly distinguished with route_type='straight_line', NEVER presented as confirmed road
     straight_dist = haversine_distance(lat1, lon1, lat2, lon2)
-    # Estimate driving road distance (~25% road curvature) and transit time (~40 km/h)
-    est_road_km = round(straight_dist * 1.25, 2)
-    est_duration_min = round(max(1.0, (est_road_km / 40.0) * 60.0), 1)
+    # Estimate realistic travel duration at ~45 km/h
+    est_duration_min = round(max(1.0, (straight_dist / 45.0) * 60.0), 1)
     est_duration_text = format_duration(est_duration_min)
     return straight_dist, est_duration_min, est_duration_text, "straight_line"
 
@@ -447,10 +462,16 @@ def calculate_distance(payload: DistanceRequest):
                 f"(alert threshold: {payload.alert_distance} km). Get ready to get down!"
             )
         else:
-            message = (
-                f"On the way. You are {distance_km} km ({route_label}){time_part} from destination. "
-                f"Alarm will trigger at {payload.alert_distance} km."
-            )
+            if route_type == "road":
+                message = (
+                    f"On the way. You are {distance_km} km (road driving distance){time_part} from destination. "
+                    f"Alarm will trigger at {payload.alert_distance} km."
+                )
+            else:
+                message = (
+                    f"On the way. You are {distance_km} km (direct straight-line distance; road routing unavailable){time_part} from destination. "
+                    f"Alarm will trigger at {payload.alert_distance} km."
+                )
 
         return DistanceResponse(
             distance_km=distance_km,

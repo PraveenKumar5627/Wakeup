@@ -12,7 +12,7 @@ export const BACKEND_URL = (
 
 // Cache for road routing to prevent unnecessary API traffic and provide instant updates
 const roadRouteCache = new Map();
-const CACHE_TTL_MS = 25000; // 25 seconds
+const CACHE_TTL_MS = 3000; // 3 seconds: allows fresh calculation on each 5-second GPS update while preventing flood
 
 /**
  * Format duration minutes into human-readable string (e.g. '5 hr 1 min' or '45 min').
@@ -72,7 +72,20 @@ export function haversineDistanceKm(lat1, lon1, lat2, lon2) {
  * Matches Google Maps driving navigation distance.
  */
 export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
-  if (Math.abs(lat1 - lat2) < 0.0001 && Math.abs(lon1 - lon2) < 0.0001) {
+  if (
+    lat1 == null || lon1 == null || lat2 == null || lon2 == null ||
+    !Number.isFinite(Number(lat1)) || !Number.isFinite(Number(lon1)) ||
+    !Number.isFinite(Number(lat2)) || !Number.isFinite(Number(lon2))
+  ) {
+    return null;
+  }
+
+  const nLat1 = Number(lat1);
+  const nLon1 = Number(lon1);
+  const nLat2 = Number(lat2);
+  const nLon2 = Number(lon2);
+
+  if (Math.abs(nLat1 - nLat2) < 0.00015 && Math.abs(nLon1 - nLon2) < 0.00015) {
     return {
       distanceKm: 0.0,
       durationMin: 0.0,
@@ -81,42 +94,52 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
     };
   }
 
-  const cacheKey = `${lat1.toFixed(3)},${lon1.toFixed(3)}-${lat2.toFixed(3)},${lon2.toFixed(3)}`;
+  const cacheKey = `${nLat1.toFixed(5)},${nLon1.toFixed(5)}-${nLat2.toFixed(5)},${nLon2.toFixed(5)}`;
   const cached = roadRouteCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
     return cached.data;
   }
 
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3500);
+  const routingUrls = [
+    `https://router.project-osrm.org/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=false`,
+    `https://routing.openstreetmap.de/routed-car/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=false`,
+  ];
 
-    const url = `https://router.project-osrm.org/route/v1/driving/${lon1.toFixed(6)},${lat1.toFixed(6)};${lon2.toFixed(6)},${lat2.toFixed(6)}?overview=false`;
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
+  for (const url of routingUrls) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
 
-    if (res.ok) {
-      const data = await res.json();
-      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-        const primary = data.routes[0];
-        const distKm = Math.max(0, Number((primary.distance / 1000.0).toFixed(2)));
-        const durMin = Math.max(0, Number((primary.duration / 60.0).toFixed(1)));
-        const durText = formatDuration(durMin);
-        const result = {
-          distanceKm: distKm,
-          durationMin: durMin,
-          durationText: durText,
-          routeType: 'road',
-        };
-        roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
-        return result;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (res.ok) {
+        const data = await res.json();
+        if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
+          const primary = data.routes[0];
+          const distanceMeters = Number(primary.distance);
+          if (Number.isFinite(distanceMeters) && distanceMeters >= 0) {
+            const distKm = Math.max(0, Number((distanceMeters / 1000.0).toFixed(2)));
+            const durSec = Number(primary.duration || 0);
+            const durMin = Math.max(0, Number((durSec / 60.0).toFixed(1)));
+            const durText = formatDuration(durMin);
+            const result = {
+              distanceKm: distKm,
+              durationMin: durMin,
+              durationText: durText,
+              routeType: 'road',
+            };
+            roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
+            return result;
+          }
+        }
       }
+    } catch (err) {
+      console.warn('OSRM routing fetch attempt notice:', err?.message || err);
     }
-  } catch (err) {
-    console.warn('OSRM road routing direct fetch notice:', err?.message || err);
   }
 
   return null;

@@ -151,6 +151,7 @@ export default function App() {
   const lastEvalCoordsRef = useRef(null);
   const accumulatedWebTravelledRef = useRef(0.0);
   const isStartingTripRef = useRef(false);
+  const distanceRequestSeqRef = useRef(0);
 
   // ── Screen Wake Lock ─────────────────────────────────────────────────────
   const wakeLockRef = useRef(null);
@@ -443,6 +444,8 @@ export default function App() {
         return;
       }
 
+      const requestSeq = ++distanceRequestSeqRef.current;
+
       try {
         setGpsError(null);
 
@@ -487,6 +490,11 @@ export default function App() {
           accumulatedTravelledKm: localTravelled,
         });
 
+        // STALE RESPONSE PROTECTION: Discard if a newer GPS fix was evaluated while in-flight
+        if (requestSeq !== distanceRequestSeqRef.current) {
+          return;
+        }
+
         const dist = Math.max(0, Number(result.distance_km));
         const travelled = Math.max(0, Number(result.travelled_distance_km ?? localTravelled));
 
@@ -517,10 +525,9 @@ export default function App() {
         }
 
         // 3. Threshold Crossing Detection:
-        // Use straight-line Haversine distance as the proximity trigger (not road distance).
-        // This matches the native Android service alarm logic.
-        const proximityKm = haversineDistanceKm(curLat, curLng, dLat, dLng);
-        const isWithinThreshold = proximityKm <= thresh;
+        // Use actual road distance when road route is available, or straight-line as fallback
+        const triggerDistance = (result.route_type === 'road' && Number.isFinite(dist)) ? dist : straightDist;
+        const isWithinThreshold = triggerDistance <= thresh;
         const isSnoozed = isCurrentlySnoozed();
 
         if (isWithinThreshold && !isSnoozed && !alarmFiredRef.current) {
