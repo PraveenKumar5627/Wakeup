@@ -179,7 +179,8 @@ class DistanceResponse(BaseModel):
     Output schema returned to the React frontend or mobile client.
     """
     distance_km: float = Field(..., description="Calculated road or straight-line distance in kilometers")
-    alert: bool = Field(..., description="True if distance_km <= alert_distance, otherwise False")
+    road_distance_km: Optional[float] = Field(default=None, description="Authoritative driving road distance in kilometers")
+    alert: bool = Field(..., description="True if verified road distance <= alert_distance, otherwise False")
     message: str = Field(..., description="Human-readable description of current trip status")
     route_type: str = Field(default="road", description="'road' for driving distance, 'straight_line' for fallback")
     duration_min: Optional[float] = Field(default=None, description="Estimated driving time in minutes")
@@ -188,6 +189,13 @@ class DistanceResponse(BaseModel):
     travelled_distance_km: float = Field(default=0.0, description="Distance travelled from start in km")
     initial_distance_km: Optional[float] = Field(default=None, description="Initial total distance in km")
     progress_percentage: float = Field(default=0.0, description="Percentage of trip completed (0-100%)")
+    current_latitude: Optional[float] = Field(default=None, description="Origin latitude used for this calculation")
+    current_longitude: Optional[float] = Field(default=None, description="Origin longitude used for this calculation")
+    destination_latitude: Optional[float] = Field(default=None, description="Destination latitude used for this calculation")
+    destination_longitude: Optional[float] = Field(default=None, description="Destination longitude used for this calculation")
+    calculation_timestamp: Optional[float] = Field(default=None, description="Unix timestamp of when the calculation occurred")
+    calculation_source: Optional[str] = Field(default="osrm", description="Source of distance ('osrm', 'direct_osrm', 'haversine_fallback')")
+    is_valid: bool = Field(default=True, description="True if verified road distance, False if unverified fallback")
 
 
 # -----------------------------------------------------------------------------
@@ -400,10 +408,11 @@ def calculate_distance(payload: DistanceRequest):
             payload.destination_longitude,
         )
 
-        # Trigger alert strictly when the active route distance is within threshold.
-        # This prevents premature triggers when straight-line distance ("as the crow flies")
-        # is shorter than the actual road driving distance (e.g., 1.59 km straight vs 2.44 km road).
-        is_alert = distance_km <= payload.alert_distance
+        # STRICT ALARM REQUIREMENT: Only verified road route distance can satisfy the alarm threshold.
+        # Unverified straight-line fallback distance must NEVER trigger an alarm!
+        is_verified_road = (route_type == "road")
+        is_alert = is_verified_road and (distance_km <= payload.alert_distance)
+        calc_source = "osrm" if is_verified_road else "haversine_fallback"
 
         time_part = f" (~{duration_text})" if duration_text else ""
         route_label = "road driving distance" if route_type == "road" else "straight-line"
@@ -475,6 +484,7 @@ def calculate_distance(payload: DistanceRequest):
 
         return DistanceResponse(
             distance_km=distance_km,
+            road_distance_km=distance_km if is_verified_road else None,
             alert=is_alert,
             message=message,
             route_type=route_type,
@@ -484,6 +494,13 @@ def calculate_distance(payload: DistanceRequest):
             travelled_distance_km=travelled_km,
             initial_distance_km=initial_total_km,
             progress_percentage=progress_pct,
+            current_latitude=payload.current_latitude,
+            current_longitude=payload.current_longitude,
+            destination_latitude=payload.destination_latitude,
+            destination_longitude=payload.destination_longitude,
+            calculation_timestamp=time.time(),
+            calculation_source=calc_source,
+            is_valid=is_verified_road,
         )
 
     except Exception as exc:

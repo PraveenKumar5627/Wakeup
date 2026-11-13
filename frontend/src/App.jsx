@@ -525,9 +525,10 @@ export default function App() {
         }
 
         // 3. Threshold Crossing Detection:
-        // Use actual road distance when road route is available, or straight-line as fallback
-        const triggerDistance = (result.route_type === 'road' && Number.isFinite(dist)) ? dist : straightDist;
-        const isWithinThreshold = triggerDistance <= thresh;
+        // STRICT REQUIREMENT: Only verified road route distance can satisfy the alarm threshold.
+        // Unverified straight-line fallback distance must NEVER trigger an alarm!
+        const isRoadVerified = result.route_type === 'road' && Number.isFinite(dist) && dist > 0;
+        const isWithinThreshold = isRoadVerified && dist <= thresh;
         const isSnoozed = isCurrentlySnoozed();
 
         if (isWithinThreshold && !isSnoozed && !alarmFiredRef.current) {

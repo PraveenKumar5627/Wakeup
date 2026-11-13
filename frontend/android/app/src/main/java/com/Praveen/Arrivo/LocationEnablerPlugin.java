@@ -113,6 +113,9 @@ public class LocationEnablerPlugin extends Plugin {
         ret.put("timestampIso", s.timestampIso);
         ret.put("travelledDistanceKm", s.travelledDistanceKm);
         ret.put("remainingDistanceKm", s.remainingDistanceKm);
+        ret.put("roadDistanceKm", s.remainingDistanceKm);
+        ret.put("distanceKm", s.remainingDistanceKm);
+        ret.put("isValid", "road".equals(s.routeType));
         ret.put("initialDistanceKm", s.initialDistanceKm);
         ret.put("alertDistanceKm", s.alertDistanceKm);
         ret.put("durationMin", s.durationMin);

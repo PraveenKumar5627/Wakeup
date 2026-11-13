@@ -250,8 +250,10 @@ export async function calculateDistance({
     if (response.ok) {
       const backendResult = await response.json();
       if (backendResult && Number.isFinite(backendResult.distance_km)) {
+        const isRoad = (backendResult.route_type || 'road') === 'road';
         return {
           distance_km: Math.max(0, Number(backendResult.distance_km)),
+          road_distance_km: backendResult.road_distance_km != null ? Number(backendResult.road_distance_km) : (isRoad ? Number(backendResult.distance_km) : null),
           alert: Boolean(backendResult.alert),
           message: backendResult.message || '',
           route_type: backendResult.route_type || 'road',
@@ -260,6 +262,8 @@ export async function calculateDistance({
           straight_line_km: Math.max(0, Number(backendResult.straight_line_km ?? straightKm)),
           travelled_distance_km: Math.max(0, Number(backendResult.travelled_distance_km ?? localTravelledKm)),
           initial_distance_km: backendResult.initial_distance_km != null ? Math.max(0, Number(backendResult.initial_distance_km)) : straightKm,
+          is_valid: Boolean(backendResult.is_valid ?? isRoad),
+          calculation_source: backendResult.calculation_source || (isRoad ? 'osrm' : 'haversine_fallback'),
         };
       }
     }
@@ -285,6 +289,7 @@ export async function calculateDistance({
 
     return {
       distance_km: distKm,
+      road_distance_km: distKm,
       alert: isAlert,
       message,
       route_type: 'road',
@@ -293,24 +298,27 @@ export async function calculateDistance({
       straight_line_km: straightKm,
       travelled_distance_km: Math.max(0, localTravelledKm),
       initial_distance_km: distKm,
+      is_valid: true,
+      calculation_source: 'client_osrm',
     };
   }
 
   // 4. Straight-line Haversine fallback (when routing services are unreachable or offline)
-  const isAlert = straightKm <= alertDistKm;
+  // STRICT RULE: Straight-line fallback distance must NEVER trigger an alarm!
   const estimatedMin = Math.round(straightKm * 2.0);
   return {
     distance_km: straightKm,
-    alert: isAlert,
-    message: isAlert
-      ? `WAKE UP! Your destination is approximately ${straightKm} km away (straight-line). Get ready to get down!`
-      : `On the way. You are ${straightKm} km (straight-line) from destination. Alarm will trigger at ${alertDistKm} km.`,
+    road_distance_km: null,
+    alert: false,
+    message: `On the way. You are ${straightKm} km (direct straight-line distance; road routing unavailable) from destination. Alarm will trigger at ${alertDistKm} km.`,
     route_type: 'straight_line',
     duration_min: estimatedMin,
     duration_text: `${estimatedMin} min`,
     straight_line_km: straightKm,
     travelled_distance_km: Math.max(0, localTravelledKm),
     initial_distance_km: straightKm,
+    is_valid: false,
+    calculation_source: 'haversine_fallback',
   };
 }
 

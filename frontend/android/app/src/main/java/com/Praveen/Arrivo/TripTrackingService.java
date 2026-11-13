@@ -268,7 +268,7 @@ public class TripTrackingService extends Service {
     private volatile double initialTotalRoadKm = 0.0;
     private volatile double currentDurationMin = 0.0;
     private volatile String currentDurationText = "";
-    private volatile String currentRouteType = "road";
+    private volatile String currentRouteType = "pending";
 
     // Network Routing Throttling State
     private volatile long lastNetworkQueryTime = 0L;
@@ -392,7 +392,8 @@ public class TripTrackingService extends Service {
                         String tone = AlarmPlayer.getSavedTone(getApplicationContext());
                         AlarmPlayer.getInstance(getApplicationContext()).startAlarm(tone, false);
                     }
-                    postAlarmNotification(destName, calculateHaversineKm(curLatitude, curLongitude, destLat, destLng), alertDistanceKm);
+                    double notifDistKm = currentRemainingRoadKm > 0 ? currentRemainingRoadKm : alertDistanceKm;
+                    postAlarmNotification(destName, notifDistKm, alertDistanceKm);
                 } else if (isSnoozed) {
                     Log.i(TAG, "Trip restored during active snooze window. Alarm suppressed until " + snoozeExpirationTimestamp);
                 }
@@ -416,7 +417,10 @@ public class TripTrackingService extends Service {
             String name = intent.getStringExtra(EXTRA_DEST_NAME);
             double newAlertDist = intent.getDoubleExtra(EXTRA_ALERT_DISTANCE, 3.0);
 
-            boolean isSameTrip = isRunning && (Math.abs(destLat - newDestLat) < 0.0001) && (Math.abs(destLng - newDestLng) < 0.0001);
+            boolean isSameTrip = isRunning &&
+                (Math.abs(destLat - newDestLat) < 0.0001) &&
+                (Math.abs(destLng - newDestLng) < 0.0001) &&
+                (Math.abs(alertDistanceKm - newAlertDist) < 0.05);
 
             destLat = newDestLat;
             destLng = newDestLng;
@@ -766,6 +770,7 @@ public class TripTrackingService extends Service {
         prevValidLng = null;
         prevValidLocationTime = 0L;
         currentRemainingRoadKm = -1.0;
+        currentRouteType = "pending";
         initialTotalRoadKm = 0.0;
         lastNetworkQueryTime = 0L;
         lastNetworkQueryTravelledKm = 0.0;
@@ -782,7 +787,9 @@ public class TripTrackingService extends Service {
     ) {
         TripTrackingService instance = activeInstance;
         if (instance != null) {
-            boolean isSameTrip = (Math.abs(instance.destLat - dLat) < 0.0001) && (Math.abs(instance.destLng - dLng) < 0.0001);
+            boolean isSameTrip = (Math.abs(instance.destLat - dLat) < 0.0001) &&
+                (Math.abs(instance.destLng - dLng) < 0.0001) &&
+                (Math.abs(instance.alertDistanceKm - alertDist) < 0.05);
 
             instance.destLat = dLat;
             instance.destLng = dLng;
@@ -935,6 +942,7 @@ public class TripTrackingService extends Service {
         if (currentRemainingRoadKm < 0) {
             double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
             currentRemainingRoadKm = Math.round(straightKm * 100.0) / 100.0;
+            currentRouteType = "pending";
             if (initialTotalRoadKm <= 0.0) initialTotalRoadKm = currentRemainingRoadKm;
         }
 
@@ -1147,21 +1155,32 @@ public class TripTrackingService extends Service {
         // Additional validation: require reasonable GPS accuracy to prevent false alarm triggers
         boolean isAccuracyAcceptable = (curAccuracy <= 0 || curAccuracy <= 100.0f);
 
-        // When actual road distance reaches the configured alarm threshold, trigger alarm
-        // (or when straight-line distance reaches threshold as direct proximity fallback)
-        boolean isRoadThresholdReached = (currentRemainingRoadKm > 0 && currentRemainingRoadKm <= alertDistanceKm);
-        boolean isProximityThresholdReached = (straightLineKm > 0 && straightLineKm <= alertDistanceKm);
-        boolean isWithinThreshold = isRoadThresholdReached || isProximityThresholdReached;
+        // Authoritative Road Distance Threshold Check:
+        // STRICT REQUIREMENT: Only verified road route distance ("road".equals(currentRouteType))
+        // can satisfy the alarm threshold.
+        // Unverified straight-line fallback distance must NEVER trigger an alarm!
+        boolean isRoadRouteVerified = "road".equals(currentRouteType) && currentRemainingRoadKm > 0;
+        boolean isWithinThreshold = isRoadRouteVerified && (currentRemainingRoadKm <= alertDistanceKm);
 
-        if (isWithinThreshold && isAccuracyAcceptable && !hasAlarmTriggered && !isAlarmSilenced) {
+        if (!isWithinThreshold) {
+            // User is currently above/outside the alarm threshold.
+            // Reset hasAlarmTriggered so that when user approaches destination, it triggers fresh.
+            if (hasAlarmTriggered && !isSnoozed) {
+                hasAlarmTriggered = false;
+                isAlarmSilenced = false;
+            }
+            return;
+        }
+
+        if (isAccuracyAcceptable && !hasAlarmTriggered && !isAlarmSilenced) {
             hasAlarmTriggered = true;
             Log.i(TAG, String.format(Locale.US,
-                "DESTINATION REACHED! Road distance %.2f km <= Threshold %.1f km (Straight: %.2f km). Triggering AlarmPlayer!",
+                "DESTINATION REACHED! Authoritative road distance %.2f km <= Threshold %.1f km (Straight: %.2f km). Triggering AlarmPlayer!",
                 currentRemainingRoadKm, alertDistanceKm, straightLineKm));
 
             String tone = AlarmPlayer.getSavedTone(getApplicationContext());
             AlarmPlayer.getInstance(getApplicationContext()).startAlarm(tone, false);
-            postAlarmNotification(destName, straightLineKm, alertDistanceKm);
+            postAlarmNotification(destName, currentRemainingRoadKm, alertDistanceKm);
             updateSnapshotAndNotification();
         }
     }
@@ -1203,7 +1222,7 @@ public class TripTrackingService extends Service {
             etaText,
             currentRouteType,
             alarmActive,
-            calculateHaversineKm(curLatitude, curLongitude, destLat, destLng) <= alertDistanceKm,
+            ("road".equals(currentRouteType) && currentRemainingRoadKm > 0 && currentRemainingRoadKm <= alertDistanceKm),
             lastUpdateFormatted,
             true,
             destLat,
