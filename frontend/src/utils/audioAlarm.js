@@ -37,6 +37,9 @@ class AlarmSoundManager {
 
   setTone(tone) {
     this.currentTone = tone;
+    if (isNative && AlarmAudio && typeof AlarmAudio.setTone === 'function') {
+      AlarmAudio.setTone({ tone }).catch(() => {});
+    }
   }
 
   /**
@@ -232,8 +235,7 @@ class AlarmSoundManager {
     // On native Android, route alarm audio directly through Android's native Alarm volume stream
     if (isNative && AlarmAudio && typeof AlarmAudio.startAlarm === 'function') {
       AlarmAudio.startAlarm({ tone: activeTone }).catch((err) => {
-        console.warn('[AlarmAudio] Native startAlarm notice, falling back:', err);
-        this.playWebAlarmLoop(activeTone);
+        console.warn('[AlarmAudio] Native startAlarm notice:', err);
       });
 
       // Repeat vibration while alarm rings

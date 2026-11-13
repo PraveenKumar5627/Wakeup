@@ -11,10 +11,11 @@ public class AlarmAudioPlugin extends Plugin {
 
     @PluginMethod
     public void startAlarm(PluginCall call) {
-        String tone = call.getString("tone", "transit");
+        String tone = call.getString("tone", null);
         AlarmPlayer.getInstance(getContext()).startAlarm(tone, false);
         JSObject ret = new JSObject();
         ret.put("started", true);
+        ret.put("isPlaying", AlarmPlayer.getInstance(getContext()).isPlaying());
         call.resolve(ret);
     }
 
@@ -23,6 +24,25 @@ public class AlarmAudioPlugin extends Plugin {
         AlarmPlayer.getInstance(getContext()).stopAlarm();
         JSObject ret = new JSObject();
         ret.put("stopped", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void isPlaying(PluginCall call) {
+        boolean playing = AlarmPlayer.getInstance(getContext()).isPlaying();
+        JSObject ret = new JSObject();
+        ret.put("isPlaying", playing);
+        ret.put("currentTone", AlarmPlayer.getInstance(getContext()).getCurrentlyPlayingTone());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setTone(PluginCall call) {
+        String tone = call.getString("tone", "transit");
+        AlarmPlayer.saveTonePreference(getContext(), tone);
+        JSObject ret = new JSObject();
+        ret.put("saved", true);
+        ret.put("tone", tone);
         call.resolve(ret);
     }
 

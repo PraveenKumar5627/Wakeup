@@ -537,6 +537,7 @@ function fetchRealGpsPosition(isNative) {
           startLat: tripConfig?.startLat,
           startLng: tripConfig?.startLng,
           backendUrl: tripConfig?.backendUrl,
+          alarmTone: tripConfig?.alarmTone || (typeof localStorage !== 'undefined' ? (localStorage.getItem('arrivo_setting_tone') || 'transit') : 'transit'),
         }).catch((e) => console.warn('[useLocationPermission] Foreground service notice:', e));
       }
 

@@ -50,7 +50,7 @@
             android:name=".TripTrackingService"
             android:enabled="true"
             android:exported="false"
-            android:stopWithTask="false"
+            android:stopWithTask="true"
             android:foregroundServiceType="location" />
     </application>
 

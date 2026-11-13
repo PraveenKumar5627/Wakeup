@@ -7,8 +7,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
@@ -70,7 +72,11 @@ public class TripTrackingService extends Service {
     public static final String ACTION_STOP = "ACTION_STOP";
     public static final String ACTION_UPDATE = "ACTION_UPDATE";
     public static final String ACTION_STOP_ALARM = "com.Praveen.Arrivo.ACTION_STOP_ALARM";
+    public static final String ACTION_SNOOZE_ALARM = "com.Praveen.Arrivo.ACTION_SNOOZE_ALARM";
+    public static final String ACTION_EXPIRE_SNOOZE = "com.Praveen.Arrivo.ACTION_EXPIRE_SNOOZE";
     public static final String ACTION_RESTART_AFTER_TASK_REMOVED = "com.Praveen.Arrivo.ACTION_RESTART_AFTER_TASK_REMOVED";
+    public static final String EXTRA_SNOOZE_MINUTES = "EXTRA_SNOOZE_MINUTES";
+    public static final int SNOOZE_ALARM_REQUEST_CODE = 2028;
 
     public static final String EXTRA_TITLE = "EXTRA_TITLE";
     public static final String EXTRA_TEXT = "EXTRA_TEXT";
@@ -125,6 +131,9 @@ public class TripTrackingService extends Service {
         public final double destLat;
         public final double destLng;
         public final String destName;
+        public final boolean isSnoozed;
+        public final long snoozeUntil;
+        public final boolean isAlarmPlaying;
 
         public TripSnapshot(
             boolean isRunning, double latitude, double longitude, float accuracy,
@@ -132,7 +141,8 @@ public class TripTrackingService extends Service {
             double remainingDistanceKm, double initialDistanceKm, double alertDistanceKm,
             double durationMin, String durationText, String etaText, String routeType,
             boolean alarmFired, boolean isWithinThreshold, String lastUpdateFormatted,
-            boolean gpsActive, double destLat, double destLng, String destName
+            boolean gpsActive, double destLat, double destLng, String destName,
+            boolean isSnoozed, long snoozeUntil, boolean isAlarmPlaying
         ) {
             this.isRunning = isRunning;
             this.latitude = latitude;
@@ -157,6 +167,38 @@ public class TripTrackingService extends Service {
             this.destLat = destLat;
             this.destLng = destLng;
             this.destName = destName != null ? destName : "Destination";
+            this.isSnoozed = isSnoozed;
+            this.snoozeUntil = snoozeUntil;
+            this.isAlarmPlaying = isAlarmPlaying;
+        }
+
+        public TripSnapshot(
+            boolean isRunning, double latitude, double longitude, float accuracy,
+            float speed, long timestamp, String timestampIso, double travelledDistanceKm,
+            double remainingDistanceKm, double initialDistanceKm, double alertDistanceKm,
+            double durationMin, String durationText, String etaText, String routeType,
+            boolean alarmFired, boolean isWithinThreshold, String lastUpdateFormatted,
+            boolean gpsActive, double destLat, double destLng, String destName,
+            boolean isSnoozed, long snoozeUntil
+        ) {
+            this(isRunning, latitude, longitude, accuracy, speed, timestamp, timestampIso,
+                 travelledDistanceKm, remainingDistanceKm, initialDistanceKm, alertDistanceKm,
+                 durationMin, durationText, etaText, routeType, alarmFired, isWithinThreshold,
+                 lastUpdateFormatted, gpsActive, destLat, destLng, destName, isSnoozed, snoozeUntil, false);
+        }
+
+        public TripSnapshot(
+            boolean isRunning, double latitude, double longitude, float accuracy,
+            float speed, long timestamp, String timestampIso, double travelledDistanceKm,
+            double remainingDistanceKm, double initialDistanceKm, double alertDistanceKm,
+            double durationMin, String durationText, String etaText, String routeType,
+            boolean alarmFired, boolean isWithinThreshold, String lastUpdateFormatted,
+            boolean gpsActive, double destLat, double destLng, String destName
+        ) {
+            this(isRunning, latitude, longitude, accuracy, speed, timestamp, timestampIso,
+                 travelledDistanceKm, remainingDistanceKm, initialDistanceKm, alertDistanceKm,
+                 durationMin, durationText, etaText, routeType, alarmFired, isWithinThreshold,
+                 lastUpdateFormatted, gpsActive, destLat, destLng, destName, false, 0L, false);
         }
 
         public TripSnapshot(
@@ -170,12 +212,12 @@ public class TripTrackingService extends Service {
             this(isRunning, latitude, longitude, accuracy, speed, timestamp, timestampIso,
                  travelledDistanceKm, remainingDistanceKm, initialDistanceKm, alertDistanceKm,
                  durationMin, durationText, etaText, routeType, alarmFired, isWithinThreshold,
-                 lastUpdateFormatted, gpsActive, 0.0, 0.0, "Destination");
+                 lastUpdateFormatted, gpsActive, 0.0, 0.0, "Destination", false, 0L, false);
         }
     }
 
     private static volatile TripSnapshot latestSnapshot = new TripSnapshot(
-        false, 0.0, 0.0, 0.0f, 0.0f, 0L, "", 0.0, 0.0, 0.0, 3.0, 0.0, "", "", "road", false, false, "Not started", false, 0.0, 0.0, "Destination"
+        false, 0.0, 0.0, 0.0f, 0.0f, 0L, "", 0.0, 0.0, 0.0, 3.0, 0.0, "", "", "road", false, false, "Not started", false, 0.0, 0.0, "Destination", false, 0L, false
     );
 
     public static TripSnapshot getLatestSnapshot() {
@@ -238,11 +280,25 @@ public class TripTrackingService extends Service {
 
     // Alarm & Lifecycle State
     private volatile boolean hasAlarmTriggered = false;
+    private volatile boolean isAlarmSilenced = false;
+    private volatile boolean isSnoozed = false;
+    private volatile long snoozeExpirationTimestamp = 0L;
+    private volatile long snoozeStartTimestamp = 0L;
     private volatile long lastFixTimestamp = 0L;
     private volatile double curLatitude = 0.0;
     private volatile double curLongitude = 0.0;
     private volatile float curAccuracy = 0.0f;
     private volatile float curSpeed = 0.0f;
+
+    private final BroadcastReceiver snoozeBroadcastReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if ("com.Praveen.Arrivo.EXPIRE_SNOOZE".equals(intent.getAction())) {
+                Log.i(TAG, "snoozeBroadcastReceiver: com.Praveen.Arrivo.EXPIRE_SNOOZE broadcast received!");
+                expireSnoozeAndReevaluate();
+            }
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -255,6 +311,15 @@ public class TripTrackingService extends Service {
 
         createNotificationChannels();
         enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
+
+        try {
+            IntentFilter filter = new IntentFilter("com.Praveen.Arrivo.EXPIRE_SNOOZE");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(snoozeBroadcastReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(snoozeBroadcastReceiver, filter);
+            }
+        } catch (Exception ignored) {}
     }
 
     // SharedPreferences Persistence Keys
@@ -273,6 +338,10 @@ public class TripTrackingService extends Service {
     private static final String KEY_DURATION_MIN = "key_duration_min";
     private static final String KEY_DURATION_TEXT = "key_duration_text";
     private static final String KEY_ALARM_FIRED = "key_alarm_fired";
+    private static final String KEY_ALARM_SILENCED = "key_alarm_silenced";
+    private static final String KEY_IS_SNOOZED = "key_is_snoozed";
+    private static final String KEY_SNOOZE_EXPIRATION = "key_snooze_expiration";
+    private static final String KEY_SNOOZE_START = "key_snooze_start";
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -281,26 +350,33 @@ public class TripTrackingService extends Service {
         // 1. Notification action to stop alarm sound without reopening app
         if (intent != null && ACTION_STOP_ALARM.equals(intent.getAction())) {
             Log.i(TAG, "onStartCommand: ACTION_STOP_ALARM received from notification");
-            try {
-                AlarmPlayer.getInstance(this).stopAlarm();
-            } catch (Exception ignored) {}
-            try {
-                NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (manager != null) {
-                    manager.cancel(ALARM_NOTIFICATION_ID);
-                }
-            } catch (Exception ignored) {}
-            updateNotification("Arraivo: " + (destName != null ? destName : "Trip"), "Alarm stopped • Destination reached");
+            stopAlarmInternal();
             return START_STICKY;
         }
 
-        // 2. Explicit stop request from user
+        // 2. Notification or Plugin action to snooze alarm for 5 minutes
+        if (intent != null && ACTION_SNOOZE_ALARM.equals(intent.getAction())) {
+            int minutes = intent.getIntExtra(EXTRA_SNOOZE_MINUTES, 5);
+            int seconds = intent.getIntExtra("EXTRA_SNOOZE_SECONDS", 0);
+            Log.i(TAG, "onStartCommand: ACTION_SNOOZE_ALARM received with minutes=" + minutes + ", seconds=" + seconds);
+            snoozeAlarm(minutes, seconds);
+            return START_STICKY;
+        }
+
+        // 3. Exact AlarmManager trigger when 5-minute snooze has elapsed
+        if (intent != null && ACTION_EXPIRE_SNOOZE.equals(intent.getAction())) {
+            Log.i(TAG, "onStartCommand: ACTION_EXPIRE_SNOOZE received from AlarmManager!");
+            expireSnoozeAndReevaluate();
+            return START_STICKY;
+        }
+
+        // 4. Explicit stop request from user
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopForegroundService();
             return START_NOT_STICKY;
         }
 
-        // 3. Service restoration after process recreation or swipe away watchdog trigger
+        // 5. Service restoration after process recreation or swipe away watchdog trigger
         if (intent == null || ACTION_RESTART_AFTER_TASK_REMOVED.equals(intent.getAction())) {
             Log.i(TAG, "onStartCommand: Service restart triggered (intent=" + (intent != null ? intent.getAction() : "null") + ")");
             boolean restored = restoreTripStateFromPreferences();
@@ -310,9 +386,14 @@ public class TripTrackingService extends Service {
                     String.format(Locale.US, "%.1f km remaining • Running in background", Math.max(0.0, currentRemainingRoadKm)));
                 acquireWakeLock();
                 startNativeLocationUpdates();
-                if (hasAlarmTriggered) {
-                    AlarmPlayer.getInstance(getApplicationContext()).startAlarm("transit", false);
+                if (hasAlarmTriggered && !isSnoozed && !isAlarmSilenced) {
+                    if (!AlarmPlayer.getInstance(getApplicationContext()).isPlaying()) {
+                        String tone = AlarmPlayer.getSavedTone(getApplicationContext());
+                        AlarmPlayer.getInstance(getApplicationContext()).startAlarm(tone, false);
+                    }
                     postAlarmNotification(destName, calculateHaversineKm(curLatitude, curLongitude, destLat, destLng), alertDistanceKm);
+                } else if (isSnoozed) {
+                    Log.i(TAG, "Trip restored during active snooze window. Alarm suppressed until " + snoozeExpirationTimestamp);
                 }
                 return START_STICKY;
             } else {
@@ -322,18 +403,24 @@ public class TripTrackingService extends Service {
             }
         }
 
-        // 4. Standard ACTION_START or trip parameter configuration
+        // 6. Standard ACTION_START or trip parameter configuration
         String title = intent.getStringExtra(EXTRA_TITLE);
         String text = intent.getStringExtra(EXTRA_TEXT);
         if (title == null || title.trim().isEmpty()) title = DEFAULT_TITLE;
         if (text == null || text.trim().isEmpty()) text = DEFAULT_TEXT;
 
         if (intent.hasExtra(EXTRA_DEST_LAT) && intent.hasExtra(EXTRA_DEST_LNG)) {
-            destLat = intent.getDoubleExtra(EXTRA_DEST_LAT, 0.0);
-            destLng = intent.getDoubleExtra(EXTRA_DEST_LNG, 0.0);
+            double newDestLat = intent.getDoubleExtra(EXTRA_DEST_LAT, 0.0);
+            double newDestLng = intent.getDoubleExtra(EXTRA_DEST_LNG, 0.0);
             String name = intent.getStringExtra(EXTRA_DEST_NAME);
+            double newAlertDist = intent.getDoubleExtra(EXTRA_ALERT_DISTANCE, 3.0);
+
+            boolean isSameTrip = isRunning && (Math.abs(destLat - newDestLat) < 0.0001) && (Math.abs(destLng - newDestLng) < 0.0001);
+
+            destLat = newDestLat;
+            destLng = newDestLng;
             if (name != null && !name.trim().isEmpty()) destName = name.trim();
-            alertDistanceKm = intent.getDoubleExtra(EXTRA_ALERT_DISTANCE, 3.0);
+            alertDistanceKm = newAlertDist;
 
             if (intent.hasExtra(EXTRA_START_LAT)) {
                 startLat = intent.getDoubleExtra(EXTRA_START_LAT, 0.0);
@@ -345,12 +432,20 @@ public class TripTrackingService extends Service {
                 String url = intent.getStringExtra(EXTRA_BACKEND_URL);
                 if (url != null && !url.trim().isEmpty()) backendUrl = url;
             }
+            if (intent.hasExtra("EXTRA_ALARM_TONE")) {
+                String tone = intent.getStringExtra("EXTRA_ALARM_TONE");
+                AlarmPlayer.saveTonePreference(this, tone);
+            }
 
-            resetTripMetrics();
-            saveTripStateToPreferences();
-            Log.i(TAG, String.format(Locale.US,
-                "Configured Trip: Dest=%s (%.6f, %.6f), AlertThreshold=%.1f km, Backend=%s",
-                destName, destLat, destLng, alertDistanceKm, backendUrl));
+            if (!isSameTrip) {
+                resetTripMetrics();
+                saveTripStateToPreferences();
+                Log.i(TAG, String.format(Locale.US,
+                    "Configured New Trip: Dest=%s (%.6f, %.6f), AlertThreshold=%.1f km, Backend=%s",
+                    destName, destLat, destLng, alertDistanceKm, backendUrl));
+            } else {
+                Log.i(TAG, "Re-attached to SAME active trip. Preserving snooze, travelled distance, and alarm state.");
+            }
         }
 
         if (!isRunning) {
@@ -369,16 +464,15 @@ public class TripTrackingService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        Log.i(TAG, "onTaskRemoved: Arraivo application removed from Recent Apps (swipe-away)!");
-        if (isRunning) {
-            saveTripStateToPreferences();
-            updateNotification("Arraivo: " + (destName != null && !destName.isEmpty() ? destName : "Trip Active"),
-                String.format(Locale.US, "%.1f km remaining • Running in background", Math.max(0.0, currentRemainingRoadKm)));
-            scheduleWatchdogRestart();
-        }
+        Log.i(TAG, "onTaskRemoved: Arraivo application removed from Recent Apps (swipe-away). Terminating all background activity, alarm, and GPS tracking.");
+        stopForegroundService();
     }
 
     private void scheduleWatchdogRestart() {
+        // No-op: Background activity is completely stopped when app is removed from Recent Apps
+    }
+
+    private void cancelWatchdogRestart() {
         try {
             Intent restartIntent = new Intent(getApplicationContext(), TripTrackingService.class);
             restartIntent.setAction(ACTION_RESTART_AFTER_TASK_REMOVED);
@@ -392,42 +486,176 @@ public class TripTrackingService extends Service {
                     : PendingIntent.FLAG_UPDATE_CURRENT
             );
             AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-            if (alarmManager != null) {
-                long triggerAt = System.currentTimeMillis() + 1500;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
-                } else {
-                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
-                }
-                Log.i(TAG, "Watchdog restart scheduled in 1.5s via AlarmManager");
+            if (alarmManager != null && pendingIntent != null) {
+                alarmManager.cancel(pendingIntent);
+                pendingIntent.cancel();
+                Log.d(TAG, "Watchdog restart cancelled");
             }
+        } catch (Exception ignored) {}
+    }
+
+    public synchronized void snoozeAlarm(int minutes) {
+        snoozeAlarm(minutes, 0);
+    }
+
+    public synchronized void snoozeAlarm(int minutes, int seconds) {
+        long now = System.currentTimeMillis();
+        long durationMs = (seconds > 0) ? (seconds * 1000L) : ((minutes > 0 ? minutes : 5) * 60 * 1000L);
+        snoozeStartTimestamp = now;
+        snoozeExpirationTimestamp = now + durationMs;
+        isSnoozed = true;
+        hasAlarmTriggered = false; // Reset so checkAndTriggerAlarm can re-trigger when snooze expires
+        isAlarmSilenced = false;
+
+        Log.i(TAG, String.format(Locale.US,
+            "Alarm SNOOZED for %d min / %d sec. Expiration scheduled at: %d (in %d ms)",
+            minutes, seconds, snoozeExpirationTimestamp, durationMs));
+
+        // 1. Immediately silence alarm sound
+        try {
+            AlarmPlayer.getInstance(this).stopAlarm();
+        } catch (Exception ignored) {}
+
+        // 2. Dismiss high-priority alarm notification
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(ALARM_NOTIFICATION_ID);
+            }
+        } catch (Exception ignored) {}
+
+        // 3. Update persistent notification
+        String title = "Arraivo: " + (destName != null && !destName.isEmpty() ? destName : "Trip Active");
+        String text = String.format(Locale.US, "Alarm snoozed for %d min • %.1f km remaining",
+            minutes, Math.max(0.0, currentRemainingRoadKm));
+        updateNotification(title, text);
+
+        // 4. Schedule exact wake-up via Android AlarmManager
+        scheduleSnoozeExpiration(snoozeExpirationTimestamp);
+
+        // 5. Persist to SharedPreferences
+        saveTripStateToPreferences();
+
+        // 6. Push updated snapshot to React/Capacitor listeners
+        updateSnapshotAndNotification();
+    }
+
+    public synchronized void expireSnoozeAndReevaluate() {
+        Log.i(TAG, "expireSnoozeAndReevaluate: resetting snooze and re-evaluating trip proximity");
+        isSnoozed = false;
+        snoozeExpirationTimestamp = 0L;
+        snoozeStartTimestamp = 0L;
+        hasAlarmTriggered = false;
+        isAlarmSilenced = false;
+        saveTripStateToPreferences();
+        checkAndTriggerAlarm();
+        updateSnapshotAndNotification();
+    }
+
+    public synchronized void stopAlarmFromPlugin() {
+        Log.i(TAG, "stopAlarmFromPlugin: User tapped Stop Alarm in UI");
+        stopAlarmInternal();
+    }
+
+    public synchronized void stopAlarmInternal() {
+        Log.i(TAG, "stopAlarmInternal: Stopping active destination alarm and updating persistent state");
+        cancelSnoozeAlarm();
+        isSnoozed = false;
+        snoozeExpirationTimestamp = 0L;
+        snoozeStartTimestamp = 0L;
+        hasAlarmTriggered = false;
+        isAlarmSilenced = true;
+        saveTripStateToPreferences();
+
+        try {
+            AlarmPlayer.getInstance(this).stopAlarm();
+        } catch (Exception ignored) {}
+
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(ALARM_NOTIFICATION_ID);
+            }
+        } catch (Exception ignored) {}
+
+        updateNotification("Arraivo: " + (destName != null ? destName : "Trip"), "Alarm stopped • Destination reached");
+        updateSnapshotAndNotification();
+    }
+
+    private void scheduleSnoozeExpiration(long triggerAtMillis) {
+        cancelSnoozeAlarm();
+        try {
+            AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager == null) return;
+
+            Intent expireIntent = new Intent(this, TripTrackingService.class);
+            expireIntent.setAction(ACTION_EXPIRE_SNOOZE);
+            PendingIntent pendingIntent = PendingIntent.getService(
+                this,
+                SNOOZE_ALARM_REQUEST_CODE,
+                expireIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT
+            );
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMillis,
+                    pendingIntent
+                );
+            } else {
+                alarmManager.setExact(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMillis,
+                    pendingIntent
+                );
+            }
+            Log.i(TAG, "Exact AlarmManager scheduled for snooze expiration at " + triggerAtMillis);
         } catch (Exception e) {
-            Log.w(TAG, "Failed to schedule watchdog restart: " + e.getMessage());
+            Log.w(TAG, "Failed to schedule AlarmManager for snooze: " + e.getMessage());
         }
     }
 
-    private void cancelWatchdogRestart() {
+    private void cancelSnoozeAlarm() {
         try {
-            Intent restartIntent = new Intent(getApplicationContext(), TripTrackingService.class);
-            restartIntent.setAction(ACTION_RESTART_AFTER_TASK_REMOVED);
-            restartIntent.setPackage(getPackageName());
-            PendingIntent pendingIntent = PendingIntent.getForegroundService(
-                getApplicationContext(),
-                101,
-                restartIntent,
+            AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager == null) return;
+
+            Intent expireIntent = new Intent(this, TripTrackingService.class);
+            expireIntent.setAction(ACTION_EXPIRE_SNOOZE);
+            PendingIntent pendingIntent = PendingIntent.getService(
+                this,
+                SNOOZE_ALARM_REQUEST_CODE,
+                expireIntent,
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                     ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_NO_CREATE
                     : PendingIntent.FLAG_NO_CREATE
             );
             if (pendingIntent != null) {
-                AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-                if (alarmManager != null) {
-                    alarmManager.cancel(pendingIntent);
-                }
+                alarmManager.cancel(pendingIntent);
                 pendingIntent.cancel();
-                Log.d(TAG, "Watchdog restart cancelled");
+                Log.d(TAG, "Existing snooze AlarmManager cancelled");
             }
         } catch (Exception ignored) {}
+    }
+
+    public static void snoozeActiveAlarm(Context context, int minutes) {
+        snoozeActiveAlarm(context, minutes, 0);
+    }
+
+    public static void snoozeActiveAlarm(Context context, int minutes, int seconds) {
+        TripTrackingService instance = activeInstance;
+        if (instance != null) {
+            instance.snoozeAlarm(minutes, seconds);
+        } else if (context != null) {
+            Intent intent = new Intent(context, TripTrackingService.class);
+            intent.setAction(ACTION_SNOOZE_ALARM);
+            intent.putExtra(EXTRA_SNOOZE_MINUTES, minutes);
+            intent.putExtra("EXTRA_SNOOZE_SECONDS", seconds);
+            context.startService(intent);
+        }
     }
 
     private void saveTripStateToPreferences() {
@@ -448,6 +676,10 @@ public class TripTrackingService extends Service {
             editor.putFloat(KEY_DURATION_MIN, (float) currentDurationMin);
             editor.putString(KEY_DURATION_TEXT, currentDurationText != null ? currentDurationText : "");
             editor.putBoolean(KEY_ALARM_FIRED, hasAlarmTriggered);
+            editor.putBoolean(KEY_ALARM_SILENCED, isAlarmSilenced);
+            editor.putBoolean(KEY_IS_SNOOZED, isSnoozed);
+            editor.putLong(KEY_SNOOZE_EXPIRATION, snoozeExpirationTimestamp);
+            editor.putLong(KEY_SNOOZE_START, snoozeStartTimestamp);
             editor.apply();
         } catch (Exception e) {
             Log.w(TAG, "Failed to save trip state to SharedPreferences: " + e.getMessage());
@@ -479,10 +711,26 @@ public class TripTrackingService extends Service {
             currentDurationMin = prefs.getFloat(KEY_DURATION_MIN, 0.0f);
             currentDurationText = prefs.getString(KEY_DURATION_TEXT, "");
             hasAlarmTriggered = prefs.getBoolean(KEY_ALARM_FIRED, false);
+            isAlarmSilenced = prefs.getBoolean(KEY_ALARM_SILENCED, false);
+            isSnoozed = prefs.getBoolean(KEY_IS_SNOOZED, false);
+            snoozeExpirationTimestamp = prefs.getLong(KEY_SNOOZE_EXPIRATION, 0L);
+            snoozeStartTimestamp = prefs.getLong(KEY_SNOOZE_START, 0L);
+
+            long now = System.currentTimeMillis();
+            if (isSnoozed) {
+                if (now >= snoozeExpirationTimestamp) {
+                    isSnoozed = false;
+                    snoozeExpirationTimestamp = 0L;
+                    snoozeStartTimestamp = 0L;
+                    hasAlarmTriggered = false;
+                } else {
+                    scheduleSnoozeExpiration(snoozeExpirationTimestamp);
+                }
+            }
 
             Log.i(TAG, String.format(Locale.US,
-                "Restored trip from SharedPreferences: Dest=%s (%.6f, %.6f), Alert=%.1f km, Travelled=%.2f km, AlarmFired=%b",
-                destName, destLat, destLng, alertDistanceKm, accumulatedTravelledKm, hasAlarmTriggered));
+                "Restored trip from SharedPreferences: Dest=%s (%.6f, %.6f), Alert=%.1f km, Travelled=%.2f km, AlarmFired=%b, IsSnoozed=%b",
+                destName, destLat, destLng, alertDistanceKm, accumulatedTravelledKm, hasAlarmTriggered, isSnoozed));
 
             return (Math.abs(destLat) > 0.0001 || Math.abs(destLng) > 0.0001);
         } catch (Exception e) {
@@ -493,6 +741,12 @@ public class TripTrackingService extends Service {
 
     private void clearTripStateFromPreferences() {
         try {
+            cancelSnoozeAlarm();
+            isSnoozed = false;
+            snoozeExpirationTimestamp = 0L;
+            snoozeStartTimestamp = 0L;
+            hasAlarmTriggered = false;
+            isAlarmSilenced = false;
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             prefs.edit().clear().apply();
             Log.d(TAG, "Trip state cleared from SharedPreferences");
@@ -502,6 +756,10 @@ public class TripTrackingService extends Service {
     }
 
     private void resetTripMetrics() {
+        cancelSnoozeAlarm();
+        isSnoozed = false;
+        snoozeExpirationTimestamp = 0L;
+        snoozeStartTimestamp = 0L;
         accumulatedTravelledKm = 0.0;
         prevValidLat = null;
         prevValidLng = null;
@@ -514,6 +772,7 @@ public class TripTrackingService extends Service {
         lastNetworkQueryLat = 0.0;
         lastNetworkQueryLng = 0.0;
         hasAlarmTriggered = false;
+        isAlarmSilenced = false;
     }
 
     public static void updateTripConfig(
@@ -522,17 +781,24 @@ public class TripTrackingService extends Service {
     ) {
         TripTrackingService instance = activeInstance;
         if (instance != null) {
+            boolean isSameTrip = (Math.abs(instance.destLat - dLat) < 0.0001) && (Math.abs(instance.destLng - dLng) < 0.0001);
+
             instance.destLat = dLat;
             instance.destLng = dLng;
             if (dName != null && !dName.trim().isEmpty()) instance.destName = dName;
             instance.alertDistanceKm = alertDist;
-            instance.startLat = sLat;
-            instance.startLng = sLng;
+            if (sLat != null) instance.startLat = sLat;
+            if (sLng != null) instance.startLng = sLng;
             if (bUrl != null && !bUrl.trim().isEmpty()) instance.backendUrl = bUrl;
-            instance.resetTripMetrics();
-            Log.i(TAG, String.format(Locale.US,
-                "Trip config updated: Dest=%s (%.6f, %.6f), Alert=%.1fkm",
-                instance.destName, dLat, dLng, alertDist));
+
+            if (!isSameTrip) {
+                instance.resetTripMetrics();
+                Log.i(TAG, String.format(Locale.US,
+                    "Trip config updated: Dest=%s (%.6f, %.6f), Alert=%.1fkm",
+                    instance.destName, dLat, dLng, alertDist));
+            } else {
+                Log.i(TAG, "Trip config re-attached to SAME destination. Preserving active snooze & trip metrics.");
+            }
             instance.startNativeLocationUpdates();
         }
     }
@@ -836,22 +1102,39 @@ public class TripTrackingService extends Service {
     }
 
     private void checkAndTriggerAlarm() {
+        long now = System.currentTimeMillis();
+
+        // 1. Snooze Protection Check
+        if (isSnoozed) {
+            if (now < snoozeExpirationTimestamp) {
+                // Snooze is currently ACTIVE - strictly suppress alarm trigger, audio, and notification
+                return;
+            } else {
+                Log.i(TAG, "checkAndTriggerAlarm: Snooze duration has elapsed! Re-enabling proximity alarm check.");
+                isSnoozed = false;
+                snoozeExpirationTimestamp = 0L;
+                snoozeStartTimestamp = 0L;
+                hasAlarmTriggered = false;
+                saveTripStateToPreferences();
+            }
+        }
+
         // Use straight-line Haversine distance (proximity threshold), NOT road distance
         // The alarm distance is a proximity threshold as specified by the user
         double straightLineKm = calculateHaversineKm(curLatitude, curLongitude, destLat, destLng);
 
-        // Additional validation: require at least 2 consecutive valid fixes within threshold
-        // and reasonable GPS accuracy to prevent false alarm triggers
+        // Additional validation: require reasonable GPS accuracy to prevent false alarm triggers
         boolean isAccuracyAcceptable = (curAccuracy > 0 && curAccuracy <= 100.0f);
         boolean isWithinThreshold = (straightLineKm > 0 && straightLineKm <= alertDistanceKm);
 
-        if (isWithinThreshold && isAccuracyAcceptable && !hasAlarmTriggered) {
+        if (isWithinThreshold && isAccuracyAcceptable && !hasAlarmTriggered && !isAlarmSilenced) {
             hasAlarmTriggered = true;
             Log.i(TAG, String.format(Locale.US,
                 "DESTINATION REACHED! Straight-line distance %.2f km <= Threshold %.1f km (Road: %.2f km). Triggering AlarmPlayer!",
                 straightLineKm, alertDistanceKm, currentRemainingRoadKm));
 
-            AlarmPlayer.getInstance(getApplicationContext()).startAlarm("transit", false);
+            String tone = AlarmPlayer.getSavedTone(getApplicationContext());
+            AlarmPlayer.getInstance(getApplicationContext()).startAlarm(tone, false);
             postAlarmNotification(destName, straightLineKm, alertDistanceKm);
             updateSnapshotAndNotification();
         }
@@ -874,6 +1157,8 @@ public class TripTrackingService extends Service {
         }
 
         double finalInitialKm = Math.max(initialTotalRoadKm, currentRemainingRoadKm + accumulatedTravelledKm);
+        boolean alarmActive = hasAlarmTriggered && !isSnoozed && !isAlarmSilenced;
+        boolean alarmPlaying = AlarmPlayer.getInstance(this).isPlaying();
 
         TripSnapshot snapshot = new TripSnapshot(
             isRunning,
@@ -891,13 +1176,16 @@ public class TripTrackingService extends Service {
             currentDurationText,
             etaText,
             currentRouteType,
-            hasAlarmTriggered,
+            alarmActive,
             calculateHaversineKm(curLatitude, curLongitude, destLat, destLng) <= alertDistanceKm,
             lastUpdateFormatted,
             true,
             destLat,
             destLng,
-            destName
+            destName,
+            isSnoozed,
+            snoozeExpirationTimestamp,
+            alarmPlaying
         );
 
         latestSnapshot = snapshot;
@@ -1041,6 +1329,18 @@ public class TripTrackingService extends Service {
                     : PendingIntent.FLAG_UPDATE_CURRENT
             );
 
+            Intent snoozeAlarmIntent = new Intent(this, TripTrackingService.class);
+            snoozeAlarmIntent.setAction(ACTION_SNOOZE_ALARM);
+            snoozeAlarmIntent.putExtra(EXTRA_SNOOZE_MINUTES, 5);
+            PendingIntent snoozeAlarmPendingIntent = PendingIntent.getService(
+                this,
+                3,
+                snoozeAlarmIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT
+            );
+
             String title = "DESTINATION REACHED: " + destination;
             String text = String.format(Locale.US, "Wake up! You are %.1f km from %s (Alarm threshold: %.1f km)",
                 currentDistKm, destination, thresholdKm);
@@ -1053,12 +1353,13 @@ public class TripTrackingService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setAutoCancel(false)
-                .setOngoing(true)
+                .setAutoCancel(true)
+                .setOngoing(false)
+                .addAction(android.R.drawable.ic_popup_reminder, "Snooze (5 min)", snoozeAlarmPendingIntent)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Alarm", stopAlarmPendingIntent);
 
             manager.notify(ALARM_NOTIFICATION_ID, builder.build());
-            Log.i(TAG, "High-priority alarm notification posted to lock screen with interactive Stop Alarm action");
+            Log.i(TAG, "High-priority alarm notification posted to lock screen with interactive Snooze & Stop actions");
         } catch (Exception e) {
             Log.w(TAG, "Failed to post alarm notification: " + e.getMessage());
         }
@@ -1093,22 +1394,23 @@ public class TripTrackingService extends Service {
     }
 
     private void stopForegroundService() {
-        Log.i(TAG, "stopForegroundService: Stopping native trip tracking and foreground mode");
+        Log.i(TAG, "stopForegroundService: Completely stopping native trip tracking, alarm audio, notifications, and foreground mode");
         cancelWatchdogRestart();
+        cancelSnoozeAlarm();
         clearTripStateFromPreferences();
+        resetTripMetrics();
         isRunning = false;
+        hasAlarmTriggered = false;
+        isAlarmSilenced = true;
+        isSnoozed = false;
+        snoozeExpirationTimestamp = 0L;
+        snoozeStartTimestamp = 0L;
+
         stopNativeLocationUpdates();
         releaseWakeLock();
 
         try {
             AlarmPlayer.getInstance(this).stopAlarm();
-        } catch (Exception ignored) {}
-
-        try {
-            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager != null) {
-                manager.cancel(ALARM_NOTIFICATION_ID);
-            }
         } catch (Exception ignored) {}
 
         try {
@@ -1121,15 +1423,29 @@ public class TripTrackingService extends Service {
             Log.w(TAG, "stopForeground error: " + e.getMessage());
         }
 
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(NOTIFICATION_ID);
+                manager.cancel(ALARM_NOTIFICATION_ID);
+                manager.cancelAll();
+            }
+        } catch (Exception ignored) {}
+
         stopSelf();
         activeInstance = null;
     }
 
     @Override
     public void onDestroy() {
-        Log.i(TAG, "onDestroy invoked");
+        Log.i(TAG, "onDestroy invoked: Completely tearing down TripTrackingService");
         isRunning = false;
         activeInstance = null;
+        try {
+            unregisterReceiver(snoozeBroadcastReceiver);
+        } catch (Exception ignored) {}
+        cancelWatchdogRestart();
+        cancelSnoozeAlarm();
         stopNativeLocationUpdates();
         releaseWakeLock();
         if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
@@ -1138,6 +1454,20 @@ public class TripTrackingService extends Service {
         try {
             AlarmPlayer.getInstance(this).stopAlarm();
         } catch (Exception ignored) {}
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.cancel(NOTIFICATION_ID);
+                manager.cancel(ALARM_NOTIFICATION_ID);
+                manager.cancelAll();
+            }
+        } catch (Exception ignored) {}
+        latestSnapshot = new TripSnapshot(
+            false, 0.0, 0.0, 0.0f, 0.0f, 0L, "",
+            0.0, -1.0, 0.0, alertDistanceKm > 0 ? alertDistanceKm : 3.0,
+            0.0, "", "", "road", false, false, "Trip ended", false,
+            0.0, 0.0, "Destination", false, 0L, false
+        );
         super.onDestroy();
     }
 

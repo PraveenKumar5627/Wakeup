@@ -126,13 +126,57 @@ public class LocationEnablerPlugin extends Plugin {
         ret.put("destLat", s.destLat);
         ret.put("destLng", s.destLng);
         ret.put("destName", s.destName);
+        ret.put("isSnoozed", s.isSnoozed);
+        ret.put("snoozeUntil", s.snoozeUntil);
+        ret.put("isAlarmPlaying", s.isAlarmPlaying);
         return ret;
+    }
+
+    @PluginMethod
+    public void snoozeAlarm(PluginCall call) {
+        try {
+            int minutes = call.getInt("minutes", 5);
+            int seconds = call.getInt("seconds", 0);
+            TripTrackingService.snoozeActiveAlarm(getContext(), minutes, seconds);
+            JSObject ret = new JSObject();
+            ret.put("snoozed", true);
+            ret.put("minutes", minutes);
+            ret.put("seconds", seconds);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Could not snooze alarm: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void expireSnooze(PluginCall call) {
+        try {
+            TripTrackingService instance = TripTrackingService.getActiveInstance();
+            if (instance != null) {
+                instance.expireSnoozeAndReevaluate();
+                JSObject ret = new JSObject();
+                ret.put("expired", true);
+                call.resolve(ret);
+            } else {
+                call.reject("TripTrackingService is not running");
+            }
+        } catch (Exception e) {
+            call.reject("Could not expire snooze: " + e.getMessage());
+        }
     }
 
     @PluginMethod
     public void stopAlarm(PluginCall call) {
         try {
             AlarmPlayer.getInstance(getContext()).stopAlarm();
+            TripTrackingService instance = TripTrackingService.getActiveInstance();
+            if (instance != null) {
+                instance.stopAlarmFromPlugin();
+            } else {
+                Intent intent = new Intent(getContext(), TripTrackingService.class);
+                intent.setAction(TripTrackingService.ACTION_STOP_ALARM);
+                getContext().startService(intent);
+            }
             android.app.NotificationManager manager = (android.app.NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
                 manager.cancel(TripTrackingService.ALARM_NOTIFICATION_ID);
@@ -174,6 +218,10 @@ public class LocationEnablerPlugin extends Plugin {
             Double startLat = call.getDouble("startLat");
             Double startLng = call.getDouble("startLng");
             String backendUrl = call.getString("backendUrl", "http://10.0.2.2:8000");
+            String alarmTone = call.getString("alarmTone");
+            if (alarmTone != null && !alarmTone.trim().isEmpty()) {
+                AlarmPlayer.saveTonePreference(getContext(), alarmTone);
+            }
 
             // If service is already active in foreground, update trip configuration directly
             if (TripTrackingService.isRunning()) {
@@ -203,6 +251,7 @@ public class LocationEnablerPlugin extends Plugin {
             if (startLat != null) intent.putExtra(TripTrackingService.EXTRA_START_LAT, startLat);
             if (startLng != null) intent.putExtra(TripTrackingService.EXTRA_START_LNG, startLng);
             if (backendUrl != null) intent.putExtra(TripTrackingService.EXTRA_BACKEND_URL, backendUrl);
+            if (alarmTone != null && !alarmTone.trim().isEmpty()) intent.putExtra("EXTRA_ALARM_TONE", alarmTone.trim());
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 try {

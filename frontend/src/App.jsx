@@ -126,6 +126,20 @@ export default function App() {
   const alarmFiredRef = useRef(false);
   const snoozeUntilRef = useRef(0);
 
+  const isCurrentlySnoozed = useCallback(() => {
+    if (snoozeUntilRef.current > 0 && Date.now() < snoozeUntilRef.current) {
+      return true;
+    }
+    try {
+      const saved = Number(localStorage.getItem('arraivo_snooze_until'));
+      if (saved > Date.now()) {
+        snoozeUntilRef.current = saved;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }, []);
+
   // ── Past Trips ───────────────────────────────────────────────────────────
   const [pastTrips, setPastTrips] = useState([]);
 
@@ -178,6 +192,17 @@ export default function App() {
     const savedTone = localStorage.getItem('arrivo_setting_tone') || 'transit';
     alarmAudio.setTone(savedTone);
     alarmAudio.loadCustomAudio();
+
+    // Restore persistent snooze state if active
+    try {
+      const savedSnooze = Number(localStorage.getItem('arraivo_snooze_until'));
+      if (savedSnooze > Date.now()) {
+        snoozeUntilRef.current = savedSnooze;
+        console.log('[App] Restored active snooze until:', new Date(savedSnooze).toLocaleTimeString());
+      } else {
+        localStorage.removeItem('arraivo_snooze_until');
+      }
+    } catch (_) {}
   }, []);
 
   // ── Screen Wake Lock Management ──────────────────────────────────────────
@@ -245,12 +270,25 @@ export default function App() {
           setIsTripActive(true);
           setActiveTab('map');
 
-          if (status.alarmFired) {
+          if (status.isSnoozed && status.snoozeUntil > Date.now()) {
+            snoozeUntilRef.current = status.snoozeUntil;
+            try {
+              localStorage.setItem('arraivo_snooze_until', String(status.snoozeUntil));
+            } catch (_) {}
+          }
+          const currentlySnoozed = isCurrentlySnoozed() || (status.isSnoozed && status.snoozeUntil > Date.now());
+
+          if (status.alarmFired && !currentlySnoozed) {
             alarmFiredRef.current = true;
             setIsAlarmActive(true);
             alarmAudio.startAlarm();
             setCurrentScreen('alarm');
           } else {
+            if (currentlySnoozed) {
+              alarmFiredRef.current = false;
+              setIsAlarmActive(false);
+              alarmAudio.stopAlarm();
+            }
             setCurrentScreen('active_trip');
           }
 
@@ -272,7 +310,8 @@ export default function App() {
                     straightLineKm: update.straightLineKm || null,
                   });
                 }
-                if (update.alarmFired && !alarmFiredRef.current) {
+                const isSnoozedNow = isCurrentlySnoozed() || (update.isSnoozed && update.snoozeUntil > Date.now());
+                if (update.alarmFired && !alarmFiredRef.current && !isSnoozedNow) {
                   alarmFiredRef.current = true;
                   setIsAlarmActive(true);
                   alarmAudio.startAlarm();
@@ -290,18 +329,38 @@ export default function App() {
             }
           );
           return true;
+        } else {
+          // If native background service is not running, clear temporary active trip/alarm state
+          setIsTripActive(false);
+          setIsAlarmActive(false);
+          alarmFiredRef.current = false;
+          snoozeUntilRef.current = 0;
+          try {
+            localStorage.removeItem('arraivo_snooze_until');
+          } catch (_) {}
+          alarmAudio.stopAlarm();
         }
       } catch (err) {
         console.warn('[App] Error in restoreActiveTripIfRunning:', err);
       }
     }
     return false;
-  }, [isNative, startWatch]);
+  }, [isNative, startWatch, isCurrentlySnoozed]);
 
   // ── Splash Screen Finish Handler ──────────────────────────────────────────
   const handleSplashFinish = useCallback(async () => {
     const didRestore = await restoreActiveTripIfRunning();
     if (didRestore) return;
+
+    // Active trip was not running: clean up any lingering active alarm/snooze runtime state
+    try {
+      localStorage.removeItem('arraivo_snooze_until');
+    } catch (_) {}
+    snoozeUntilRef.current = 0;
+    alarmFiredRef.current = false;
+    setIsAlarmActive(false);
+    setIsTripActive(false);
+    alarmAudio.stopAlarm();
 
     const saved = getSavedUsername();
     if (saved) {
@@ -338,7 +397,14 @@ export default function App() {
                   straightLineKm: status.straightLineKm || null,
                 });
               }
-              if (status.alarmFired && !alarmFiredRef.current) {
+              if (status.isSnoozed && status.snoozeUntil > Date.now()) {
+                snoozeUntilRef.current = status.snoozeUntil;
+                try {
+                  localStorage.setItem('arraivo_snooze_until', String(status.snoozeUntil));
+                } catch (_) {}
+              }
+              const isSnoozedNow = isCurrentlySnoozed() || (status.isSnoozed && status.snoozeUntil > Date.now());
+              if (status.alarmFired && !alarmFiredRef.current && !isSnoozedNow) {
                 alarmFiredRef.current = true;
                 setIsAlarmActive(true);
                 alarmAudio.startAlarm();
@@ -356,7 +422,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleResumeSync);
       window.removeEventListener('focus', handleResumeSync);
     };
-  }, [isTripActive, isNative, restoreActiveTripIfRunning]);
+  }, [isTripActive, isNative, restoreActiveTripIfRunning, isCurrentlySnoozed]);
 
   // ── Core Distance Evaluation & Real Distance Alarm Engine ────────────────
   const evaluateDistance = useCallback(
@@ -455,7 +521,7 @@ export default function App() {
         // This matches the native Android service alarm logic.
         const proximityKm = haversineDistanceKm(curLat, curLng, dLat, dLng);
         const isWithinThreshold = proximityKm <= thresh;
-        const isSnoozed = Date.now() < snoozeUntilRef.current;
+        const isSnoozed = isCurrentlySnoozed();
 
         if (isWithinThreshold && !isSnoozed && !alarmFiredRef.current) {
           // On native Android, TripTrackingService is the authoritative background alarm engine
@@ -471,8 +537,27 @@ export default function App() {
         console.warn('Distance evaluation notice:', err);
       }
     },
-    [updateTrackingNotification, isNative]
+    [updateTrackingNotification, isNative, isCurrentlySnoozed]
   );
+
+  // ── Foreground Snooze Expiration Monitor ─────────────────────────────────
+  useEffect(() => {
+    if (!isTripActive) return;
+    const interval = setInterval(() => {
+      if (snoozeUntilRef.current > 0 && Date.now() >= snoozeUntilRef.current) {
+        console.log('[App] Foreground snooze elapsed.');
+        snoozeUntilRef.current = 0;
+        try {
+          localStorage.removeItem('arraivo_snooze_until');
+        } catch (_) {}
+        // On web fallback, trigger proximity check if within threshold
+        if (!isNative && currentLocation?.lat && currentLocation?.lng && destination) {
+          evaluateDistance(currentLocation.lat, currentLocation.lng, destination, alertDistanceKm);
+        }
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [isTripActive, isNative, currentLocation, destination, alertDistanceKm, evaluateDistance]);
 
   // ── Start Trip Action ────────────────────────────────────────────────────
   const handleStartTrip = async (dest, distKm) => {
@@ -508,6 +593,9 @@ export default function App() {
   const initiateActiveTracking = async (dest, distKm, initialLoc = null) => {
     alarmFiredRef.current = false;
     snoozeUntilRef.current = 0;
+    try {
+      localStorage.removeItem('arraivo_snooze_until');
+    } catch (_) {}
     setIsTripActive(true);
     setTripStartTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
 
@@ -562,7 +650,8 @@ export default function App() {
               straightLineKm: update.straightLineKm || null,
             });
           }
-          if (update.alarmFired && !alarmFiredRef.current) {
+          const isSnoozedNow = isCurrentlySnoozed() || (update.isSnoozed && update.snoozeUntil > Date.now());
+          if (update.alarmFired && !alarmFiredRef.current && !isSnoozedNow) {
             alarmFiredRef.current = true;
             setIsAlarmActive(true);
             alarmAudio.startAlarm();
@@ -583,6 +672,7 @@ export default function App() {
         startLat: tripStartCoordsRef.current?.lat,
         startLng: tripStartCoordsRef.current?.lng,
         backendUrl: BACKEND_URL,
+        alarmTone: localStorage.getItem('arrivo_setting_tone') || 'transit',
       }
     );
   };
@@ -612,14 +702,27 @@ export default function App() {
   // ── Alarm Screen Actions ─────────────────────────────────────────────────
   const handleSnooze = () => {
     alarmAudio.stopAlarm();
-    if (isNative && LocationEnabler && typeof LocationEnabler.stopAlarm === 'function') {
-      LocationEnabler.stopAlarm().catch(() => {});
-    }
     setIsAlarmActive(false);
+
     // Snooze for 5 minutes (or configured snooze)
     const snoozeMins = Number(localStorage.getItem('arrivo_setting_snooze')) || 5;
-    snoozeUntilRef.current = Date.now() + snoozeMins * 60 * 1000;
+    const expireTime = Date.now() + snoozeMins * 60 * 1000;
+    snoozeUntilRef.current = expireTime;
+    try {
+      localStorage.setItem('arraivo_snooze_until', String(expireTime));
+    } catch (_) {}
+
     alarmFiredRef.current = false;
+
+    // Call native snooze method to schedule exact AlarmManager wake-up and silence native background alarm
+    if (isNative && LocationEnabler && typeof LocationEnabler.snoozeAlarm === 'function') {
+      LocationEnabler.snoozeAlarm({ minutes: snoozeMins }).catch((err) => {
+        console.warn('[App] Native snoozeAlarm error:', err);
+      });
+    } else if (isNative && LocationEnabler && typeof LocationEnabler.stopAlarm === 'function') {
+      LocationEnabler.stopAlarm().catch(() => {});
+    }
+
     setCurrentScreen('active_trip');
   };
 
@@ -629,6 +732,10 @@ export default function App() {
       LocationEnabler.stopAlarm().catch(() => {});
     }
     setIsAlarmActive(false);
+    snoozeUntilRef.current = 0;
+    try {
+      localStorage.removeItem('arraivo_snooze_until');
+    } catch (_) {}
     // Alarm fired state remains true so it does NOT trigger again during this trip!
     // Move to Trip Summary ("Trip Ongoing")
     setCurrentScreen('summary');
@@ -642,6 +749,10 @@ export default function App() {
     setIsAlarmActive(false);
     setIsSimulating(false);
     if (simTimerRef.current) clearInterval(simTimerRef.current);
+    snoozeUntilRef.current = 0;
+    try {
+      localStorage.removeItem('arraivo_snooze_until');
+    } catch (_) {}
     const startCoords = tripStartCoordsRef.current;
     tripStartCoordsRef.current = null;
     lastEvalCoordsRef.current = null;
@@ -683,6 +794,10 @@ export default function App() {
     alarmAudio.stopAlarm();
     setIsTripActive(false);
     setIsAlarmActive(false);
+    snoozeUntilRef.current = 0;
+    try {
+      localStorage.removeItem('arraivo_snooze_until');
+    } catch (_) {}
     tripStartCoordsRef.current = null;
     isStartingTripRef.current = false;
     setRemainingDistanceKm(null);
