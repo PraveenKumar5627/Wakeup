@@ -40,6 +40,9 @@ import {
   saveTrip,
   deleteTrip,
   checkBackendHealth,
+  cacheRouteBeforeTravel,
+  saveTripRouteToCache,
+  getCachedTripRoute,
 } from './utils/api';
 import { alarmAudio } from './utils/audioAlarm';
 
@@ -527,7 +530,7 @@ export default function App() {
         // 3. Threshold Crossing Detection:
         // STRICT REQUIREMENT: Only verified road route distance can satisfy the alarm threshold.
         // Unverified straight-line fallback distance must NEVER trigger an alarm!
-        const isRoadVerified = result.route_type === 'road' && Number.isFinite(dist) && dist > 0;
+        const isRoadVerified = (result.route_type === 'road' || result.route_type === 'cached_road') && Number.isFinite(dist) && dist > 0;
         const isWithinThreshold = isRoadVerified && dist <= thresh;
         const isSnoozed = isCurrentlySnoozed();
 
@@ -616,6 +619,24 @@ export default function App() {
       setInitialDistanceKm(instantKm);
       setTravelledDistanceKm(0.0);
       evaluateDistance(loc.lat, loc.lng, dest, distKm).catch(() => {});
+
+      // Pre-cache highway route for offline capability
+      cacheRouteBeforeTravel({
+        startLat: loc.lat,
+        startLng: loc.lng,
+        destLat: dest.lat,
+        destLng: dest.lng,
+        destName: dest.name,
+        alertDistance: distKm,
+      }).then((cached) => {
+        if (cached && isNative && LocationEnabler && typeof LocationEnabler.cacheTripRoute === 'function') {
+          LocationEnabler.cacheTripRoute({
+            destLat: dest.lat,
+            destLng: dest.lng,
+            cachedRouteJson: JSON.stringify(cached),
+          }).catch(() => {});
+        }
+      }).catch(() => {});
     } else {
       tripStartCoordsRef.current = null;
       setRemainingDistanceKm(null);
@@ -681,6 +702,7 @@ export default function App() {
         startLng: tripStartCoordsRef.current?.lng,
         backendUrl: BACKEND_URL,
         alarmTone: localStorage.getItem('arrivo_setting_tone') || 'transit',
+        cachedRouteJson: localStorage.getItem('arraivo_active_trip_route_cache_v1') || undefined,
       }
     );
   };

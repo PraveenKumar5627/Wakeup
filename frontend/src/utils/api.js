@@ -14,6 +14,267 @@ export const BACKEND_URL = (
 const roadRouteCache = new Map();
 const CACHE_TTL_MS = 3000; // 3 seconds: allows fresh calculation on each 5-second GPS update while preventing flood
 
+// Storage key for the active trip's cached highway route
+export const ACTIVE_ROUTE_CACHE_KEY = 'arraivo_active_trip_route_cache_v1';
+
+/**
+ * Precomputes cumulative remaining distance (in kilometers) from each vertex
+ * along the route to the final destination.
+ *
+ * @param {Array<[number, number]>} coords [[lon, lat], ...]
+ * @returns {Array<number>}
+ */
+export function computeCumulativeRemaining(coords) {
+  if (!coords || coords.length < 2) return [0.0];
+  const n = coords.length;
+  const cum = new Array(n).fill(0.0);
+  let total = 0.0;
+  for (let i = n - 2; i >= 0; i--) {
+    const p1 = coords[i];
+    const p2 = coords[i + 1];
+    const segDist = haversineDistanceKm(p1[1], p1[0], p2[1], p2[0]);
+    total += segDist;
+    cum[i] = Number(total.toFixed(3));
+  }
+  cum[n - 1] = 0.0;
+  return cum;
+}
+
+/**
+ * Persists full driving route geometry and cumulative remaining distances
+ * to localStorage for offline navigation and alarm threshold detection.
+ */
+export function saveTripRouteToCache(destLat, destLng, routeData) {
+  try {
+    if (!destLat || !destLng || !routeData) return null;
+    const payload = {
+      dest_lat: Number(destLat),
+      dest_lng: Number(destLng),
+      dest_name: routeData.dest_name || routeData.destination_name || 'Destination',
+      alert_distance_km: Number(routeData.alert_distance_km || routeData.alert_distance || 2.5),
+      total_distance_km: Number(routeData.total_distance_km || routeData.distance_km || 0.0),
+      total_duration_min: Number(routeData.total_duration_min || routeData.duration_min || 0.0),
+      total_duration_text: routeData.total_duration_text || routeData.duration_text || '',
+      coordinates: routeData.coordinates || routeData.route_geometry || [],
+      cumulative_remaining_km:
+        routeData.cumulative_remaining_km ||
+        computeCumulativeRemaining(routeData.coordinates || routeData.route_geometry || []),
+      cached_timestamp: Date.now(),
+    };
+    localStorage.setItem(ACTIVE_ROUTE_CACHE_KEY, JSON.stringify(payload));
+    return payload;
+  } catch (err) {
+    console.warn('[saveTripRouteToCache] Local storage warning:', err);
+    return null;
+  }
+}
+
+/**
+ * Retrieves the cached driving route from localStorage if it matches the target destination.
+ */
+export function getCachedTripRoute(destLat, destLng) {
+  try {
+    const raw = localStorage.getItem(ACTIVE_ROUTE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.coordinates || parsed.coordinates.length < 2) return null;
+    if (destLat != null && destLng != null) {
+      const dLatDiff = Math.abs(Number(parsed.dest_lat) - Number(destLat));
+      const dLngDiff = Math.abs(Number(parsed.dest_lng) - Number(destLng));
+      if (dLatDiff > 0.015 || dLngDiff > 0.015) {
+        return null;
+      }
+    }
+    return parsed;
+  } catch (err) {
+    console.warn('[getCachedTripRoute] Retrieval error:', err);
+    return null;
+  }
+}
+
+/**
+ * Performs orthogonal map-matching of current GPS fix onto the cached highway route polyline.
+ * Computes remaining road driving distance along the highway path.
+ * Detects off-route deviations (> 1.5 km).
+ *
+ * @param {number} curLat
+ * @param {number} curLng
+ * @param {Object} cachedRoute
+ * @returns {{
+ *   remainingRoadKm: number,
+ *   crossTrackKm: number,
+ *   isOffRoute: boolean,
+ *   segmentIndex: number,
+ *   progressFraction: number
+ * }}
+ */
+export function matchOfflineRoute(curLat, curLng, cachedRoute) {
+  if (!cachedRoute || !cachedRoute.coordinates || cachedRoute.coordinates.length < 2) {
+    return null;
+  }
+
+  const coords = cachedRoute.coordinates;
+  const cum = cachedRoute.cumulative_remaining_km || computeCumulativeRemaining(coords);
+  const n = coords.length;
+
+  let minCrossTrackKm = Infinity;
+  let bestSegIndex = 0;
+  let bestU = 0.0;
+  let bestRemainingKm = cum[0];
+
+  const straightToDest = haversineDistanceKm(curLat, curLng, cachedRoute.dest_lat, cachedRoute.dest_lng);
+
+  for (let i = 0; i < n - 1; i++) {
+    const p1 = coords[i];     // [lon, lat]
+    const p2 = coords[i + 1]; // [lon, lat]
+
+    const lat1 = p1[1];
+    const lon1 = p1[0];
+    const lat2 = p2[1];
+    const lon2 = p2[0];
+
+    // Orthogonal projection on localized Cartesian plane
+    const midLatRad = ((lat1 + lat2) / 2.0) * (Math.PI / 180.0);
+    const cosLat = Math.cos(midLatRad);
+
+    const dx = (lon2 - lon1) * cosLat;
+    const dy = lat2 - lat1;
+    const px = (curLng - lon1) * cosLat;
+    const py = curLat - lat1;
+
+    const segLenSq = dx * dx + dy * dy;
+    let u = 0.0;
+    if (segLenSq > 1e-12) {
+      u = (px * dx + py * dy) / segLenSq;
+      if (u < 0.0) u = 0.0;
+      else if (u > 1.0) u = 1.0;
+    }
+
+    const projLat = lat1 + u * (lat2 - lat1);
+    const projLon = lon1 + u * (lon2 - lon1);
+
+    const crossDist = haversineDistanceKm(curLat, curLng, projLat, projLon);
+    if (crossDist < minCrossTrackKm) {
+      minCrossTrackKm = crossDist;
+      bestSegIndex = i;
+      bestU = u;
+
+      const segDistance = haversineDistanceKm(lat1, lon1, lat2, lon2);
+      const remainingFromSeg = (1.0 - u) * segDistance + cum[i + 1];
+      bestRemainingKm = Number(remainingFromSeg.toFixed(2));
+    }
+  }
+
+  // If user is within 300m of destination point, snap to minimal distance
+  if (straightToDest <= 0.3) {
+    bestRemainingKm = Math.min(bestRemainingKm, straightToDest);
+  }
+
+  const isOffRoute = minCrossTrackKm > 1.5;
+
+  return {
+    remainingRoadKm: Math.max(0.0, bestRemainingKm),
+    crossTrackKm: Number(minCrossTrackKm.toFixed(3)),
+    isOffRoute,
+    segmentIndex: bestSegIndex,
+    progressFraction: bestU,
+  };
+}
+
+/**
+ * Pre-caches driving road route geometry before travelling or when trip starts.
+ * Queries backend /api/trip/cache-route or falls back to direct OSRM.
+ */
+export async function cacheRouteBeforeTravel({
+  startLat,
+  startLng,
+  destLat,
+  destLng,
+  destName,
+  alertDistance,
+}) {
+  if (startLat == null || startLng == null || destLat == null || destLng == null) {
+    return null;
+  }
+
+  // 1. Try Backend cache route endpoint first
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch(`${BACKEND_URL}/api/trip/cache-route`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        start_latitude: Number(startLat),
+        start_longitude: Number(startLng),
+        destination_latitude: Number(destLat),
+        destination_longitude: Number(destLng),
+        destination_name: destName || 'Destination',
+        alert_distance: Number(alertDistance) || 2.5,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && data.success && data.coordinates && data.coordinates.length > 0) {
+        saveTripRouteToCache(destLat, destLng, data);
+        return data;
+      }
+    }
+  } catch (err) {
+    console.warn('[cacheRouteBeforeTravel] Backend route caching attempt notice:', err?.message || err);
+  }
+
+  // 2. Direct OSRM Full Route Geometry Fetch
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${Number(startLng).toFixed(6)},${Number(startLat).toFixed(6)};${Number(destLng).toFixed(6)},${Number(destLat).toFixed(6)}?overview=full&geometries=geojson`;
+    const res = await fetch(osrmUrl, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
+        const primary = data.routes[0];
+        const distKm = Number((primary.distance / 1000.0).toFixed(2));
+        const durMin = Number((primary.duration / 60.0).toFixed(1));
+        const coords = primary.geometry?.coordinates || [];
+        const cumRem = computeCumulativeRemaining(coords);
+
+        const routeData = {
+          success: true,
+          destination_name: destName || 'Destination',
+          destination_latitude: Number(destLat),
+          destination_longitude: Number(destLng),
+          start_latitude: Number(startLat),
+          start_longitude: Number(startLng),
+          alert_distance_km: Number(alertDistance) || 2.5,
+          total_distance_km: distKm,
+          total_duration_min: durMin,
+          total_duration_text: formatDuration(durMin),
+          route_type: 'road',
+          coordinates: coords,
+          cumulative_remaining_km: cumRem,
+          cached_at: Date.now(),
+        };
+
+        saveTripRouteToCache(destLat, destLng, routeData);
+        return routeData;
+      }
+    }
+  } catch (err) {
+    console.warn('[cacheRouteBeforeTravel] Direct OSRM route caching notice:', err?.message || err);
+  }
+
+  return null;
+}
+
 /**
  * Format duration minutes into human-readable string (e.g. '5 hr 1 min' or '45 min').
  */
@@ -101,8 +362,8 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
   }
 
   const routingUrls = [
-    `https://router.project-osrm.org/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=false`,
-    `https://routing.openstreetmap.de/routed-car/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=false`,
+    `https://router.project-osrm.org/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=full&geometries=geojson`,
+    `https://routing.openstreetmap.de/routed-car/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=full&geometries=geojson`,
   ];
 
   for (const url of routingUrls) {
@@ -126,11 +387,27 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
             const durSec = Number(primary.duration || 0);
             const durMin = Math.max(0, Number((durSec / 60.0).toFixed(1)));
             const durText = formatDuration(durMin);
+            const coords = primary.geometry?.coordinates || [];
+
+            // If full geometry is present, cache it locally for offline navigation
+            if (coords.length > 1) {
+              saveTripRouteToCache(nLat2, nLon2, {
+                destination_latitude: nLat2,
+                destination_longitude: nLon2,
+                total_distance_km: distKm,
+                total_duration_min: durMin,
+                total_duration_text: durText,
+                coordinates: coords,
+                cumulative_remaining_km: computeCumulativeRemaining(coords),
+              });
+            }
+
             const result = {
               distanceKm: distKm,
               durationMin: durMin,
               durationText: durText,
               routeType: 'road',
+              coordinates: coords,
             };
             roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
             return result;
@@ -251,6 +528,16 @@ export async function calculateDistance({
       const backendResult = await response.json();
       if (backendResult && Number.isFinite(backendResult.distance_km)) {
         const isRoad = (backendResult.route_type || 'road') === 'road';
+        // Auto-cache route geometry if returned from backend
+        if (backendResult.route_geometry && backendResult.route_geometry.length > 1) {
+          saveTripRouteToCache(destinationLatitude, destinationLongitude, {
+            ...backendResult,
+            coordinates: backendResult.route_geometry,
+            dest_lat: destinationLatitude,
+            dest_lng: destinationLongitude,
+            alert_distance_km: alertDistKm,
+          });
+        }
         return {
           distance_km: Math.max(0, Number(backendResult.distance_km)),
           road_distance_km: backendResult.road_distance_km != null ? Number(backendResult.road_distance_km) : (isRoad ? Number(backendResult.distance_km) : null),
@@ -303,7 +590,41 @@ export async function calculateDistance({
     };
   }
 
-  // 4. Straight-line Haversine fallback (when routing services are unreachable or offline)
+  // 4. Reliable Offline Cached Highway Route Matching
+  // When internet connectivity is unavailable, match GPS coordinates to the pre-cached route geometry.
+  const cachedRoute = getCachedTripRoute(destinationLatitude, destinationLongitude);
+  if (cachedRoute && cachedRoute.coordinates && cachedRoute.coordinates.length >= 2) {
+    const match = matchOfflineRoute(currentLatitude, currentLongitude, cachedRoute);
+    if (match && !match.isOffRoute) {
+      const distKm = Math.max(0.0, match.remainingRoadKm);
+      const isAlert = distKm <= alertDistKm;
+      const durMin = Math.round(Math.max(1.0, (distKm / 45.0) * 60.0));
+      const durText = durMin < 60 ? `${durMin} min` : `${Math.floor(durMin / 60)} hr ${durMin % 60} min`;
+      const timePart = ` (~${durText})`;
+      const message = isAlert
+        ? `WAKE UP! Your destination is approximately ${distKm} km away${timePart} (alert threshold: ${alertDistKm} km, offline route verified). Get ready to get down!`
+        : `On the way (Offline). You are ${distKm} km (cached highway road distance)${timePart} from destination. Alarm will trigger at ${alertDistKm} km.`;
+
+      return {
+        distance_km: distKm,
+        road_distance_km: distKm,
+        alert: isAlert,
+        message,
+        route_type: 'cached_road',
+        duration_min: durMin,
+        duration_text: durText,
+        straight_line_km: straightKm,
+        travelled_distance_km: Math.max(0, localTravelledKm),
+        initial_distance_km: cachedRoute.total_distance_km || distKm,
+        is_valid: true,
+        calculation_source: 'offline_cached_route',
+      };
+    } else if (match && match.isOffRoute) {
+      console.warn(`[calculateDistance] Off-route detected: cross-track error ${match.crossTrackKm} km > 1.5 km`);
+    }
+  }
+
+  // 5. Straight-line Haversine fallback (when routing services are unreachable AND no cached route exists)
   // STRICT RULE: Straight-line fallback distance must NEVER trigger an alarm!
   const estimatedMin = Math.round(straightKm * 2.0);
   return {

@@ -12,7 +12,7 @@ import math
 import os
 import sys
 import time
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List, Dict, Any
 import urllib.parse
 import urllib.request
 from fastapi import FastAPI, HTTPException
@@ -196,6 +196,9 @@ class DistanceResponse(BaseModel):
     calculation_timestamp: Optional[float] = Field(default=None, description="Unix timestamp of when the calculation occurred")
     calculation_source: Optional[str] = Field(default="osrm", description="Source of distance ('osrm', 'direct_osrm', 'haversine_fallback')")
     is_valid: bool = Field(default=True, description="True if verified road distance, False if unverified fallback")
+    route_geometry: Optional[List[List[float]]] = Field(default=None, description="GeoJSON coordinates [[lon, lat], ...] of the planned driving road route")
+    cumulative_remaining_km: Optional[List[float]] = Field(default=None, description="Precalculated remaining road distance at each vertex along route")
+    route_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Metadata including point count, total distance, cached status")
 
 
 # -----------------------------------------------------------------------------
@@ -262,48 +265,61 @@ def format_duration(duration_minutes: float) -> str:
     return f"{hours} hr {mins} min"
 
 
-def get_road_distance(
+def compute_cumulative_remaining(coords: Optional[List[List[float]]]) -> List[float]:
+    """
+    coords is list of [lon, lat] pairs.
+    Returns list of remaining distances (in km) from each vertex along the road route to the destination.
+    """
+    if not coords or len(coords) < 2:
+        return [0.0] * len(coords) if coords else []
+    N = len(coords)
+    seg_dists = []
+    for i in range(N - 1):
+        seg_dists.append(haversine_distance(coords[i][1], coords[i][0], coords[i+1][1], coords[i+1][0]))
+    cumulative = [0.0] * N
+    running = 0.0
+    for i in range(N - 2, -1, -1):
+        running += seg_dists[i]
+        cumulative[i] = round(running, 2)
+    return cumulative
+
+
+def get_road_route_full(
     lat1: float, lon1: float, lat2: float, lon2: float
-) -> Tuple[float, Optional[float], Optional[str], str]:
+) -> Tuple[float, Optional[float], Optional[str], str, Optional[List[List[float]]]]:
     """
     Calculate actual driving/road distance between two points using
-    OpenStreetMap OSRM routing engines (matches Google Maps driving route).
-    Uses primary and secondary routing servers. Validates coordinates and route
-    responses strictly. If routing engines are unreachable or return no route,
-    falls back safely to straight-line spherical Haversine distance with
-    route_type='straight_line', clearly distinguishing fallback from actual road distance.
-
-    Returns:
-        (distance_km, duration_min, duration_text, route_type)
-        where route_type is 'road' or 'straight_line'
+    OpenStreetMap OSRM routing engines with full road geometry (coordinates).
+    Returns (distance_km, duration_min, duration_text, route_type, geometry_coordinates)
+    where geometry_coordinates is a list of [lon, lat] pairs along the exact driving highway.
     """
     # 1. Validate coordinate validity
     if not (math.isfinite(lat1) and math.isfinite(lon1) and math.isfinite(lat2) and math.isfinite(lon2)):
         straight = haversine_distance(lat1, lon1, lat2, lon2) if math.isfinite(lat1) and math.isfinite(lon1) else 0.0
-        return straight, None, None, "straight_line"
+        return straight, None, None, "straight_line", None
 
     if not (-90.0 <= lat1 <= 90.0 and -180.0 <= lon1 <= 180.0 and -90.0 <= lat2 <= 90.0 and -180.0 <= lon2 <= 180.0):
         straight = haversine_distance(lat1, lon1, lat2, lon2)
-        return straight, None, None, "straight_line"
+        return straight, None, None, "straight_line", None
 
     # If points are virtually identical (< 15 meters apart), return 0.0
     if abs(lat1 - lat2) < 0.00015 and abs(lon1 - lon2) < 0.00015:
-        return 0.0, 0.0, "0 min", "road"
+        return 0.0, 0.0, "0 min", "road", [[lon1, lat1], [lon2, lat2]]
 
     # Cache lookup by 5-decimal coordinates (~1.1m precision) with 3s TTL
     cache_key = (round(lat1, 5), round(lon1, 5), round(lat2, 5), round(lon2, 5))
     now = time.time()
     if cache_key in _ROUTING_CACHE:
-        cached_time, cached_dist, cached_dur, cached_text, cached_type = _ROUTING_CACHE[cache_key]
-        if now - cached_time < _CACHE_TTL_SECONDS:
-            return cached_dist, cached_dur, cached_text, cached_type
+        entry = _ROUTING_CACHE[cache_key]
+        if len(entry) == 6:
+            cached_time, cached_dist, cached_dur, cached_text, cached_type, cached_coords = entry
+            if now - cached_time < _CACHE_TTL_SECONDS:
+                return cached_dist, cached_dur, cached_text, cached_type, cached_coords
 
-    # List of OSRM routing servers:
-    # Query format: /route/v1/driving/{lon1},{lat1};{lon2},{lat2}?overview=false
-    # Must supply (longitude, latitude) in exact order for both origin and destination
+    # List of OSRM routing servers with overview=full & geometries=geojson for route polyline caching
     routing_urls = [
-        f"https://router.project-osrm.org/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=false",
-        f"https://routing.openstreetmap.de/routed-car/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=false",
+        f"https://router.project-osrm.org/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=full&geometries=geojson",
+        f"https://routing.openstreetmap.de/routed-car/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=full&geometries=geojson",
     ]
 
     for url in routing_urls:
@@ -315,7 +331,7 @@ def get_road_distance(
                     "Accept": "application/json",
                 },
             )
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
                 if resp.status == 200:
                     raw_data = resp.read().decode("utf-8")
                     data = json.loads(raw_data)
@@ -323,6 +339,8 @@ def get_road_distance(
                         primary_route = data["routes"][0]
                         distance_meters = float(primary_route.get("distance", -1.0))
                         duration_seconds = float(primary_route.get("duration", 0.0))
+                        geometry = primary_route.get("geometry", {})
+                        geometry_coords = geometry.get("coordinates", []) if isinstance(geometry, dict) else []
 
                         # Validate distance is non-negative and finite
                         if math.isfinite(distance_meters) and distance_meters >= 0.0:
@@ -341,19 +359,27 @@ def get_road_distance(
                                     for k in oldest[: len(oldest) // 5]:
                                         _ROUTING_CACHE.pop(k, None)
 
-                            _ROUTING_CACHE[cache_key] = (now, distance_km, duration_min, duration_text, "road")
-                            return distance_km, duration_min, duration_text, "road"
+                            _ROUTING_CACHE[cache_key] = (now, distance_km, duration_min, duration_text, "road", geometry_coords)
+                            return distance_km, duration_min, duration_text, "road", geometry_coords
         except Exception as exc:
             logging.debug("OSRM routing endpoint %s error: %s", url, exc)
             continue
 
     # Fallback to straight-line spherical distance with estimated duration
-    # IMPORTANT: Clearly distinguished with route_type='straight_line', NEVER presented as confirmed road
     straight_dist = haversine_distance(lat1, lon1, lat2, lon2)
-    # Estimate realistic travel duration at ~45 km/h
     est_duration_min = round(max(1.0, (straight_dist / 45.0) * 60.0), 1)
     est_duration_text = format_duration(est_duration_min)
-    return straight_dist, est_duration_min, est_duration_text, "straight_line"
+    return straight_dist, est_duration_min, est_duration_text, "straight_line", None
+
+
+def get_road_distance(
+    lat1: float, lon1: float, lat2: float, lon2: float
+) -> Tuple[float, Optional[float], Optional[str], str]:
+    """
+    Backward-compatible wrapper returning (distance_km, duration_min, duration_text, route_type).
+    """
+    dist, dur, text, rtype, _ = get_road_route_full(lat1, lon1, lat2, lon2)
+    return dist, dur, text, rtype
 
 
 # -----------------------------------------------------------------------------
@@ -401,7 +427,7 @@ def calculate_distance(payload: DistanceRequest):
             payload.destination_longitude,
         )
 
-        distance_km, duration_min, duration_text, route_type = get_road_distance(
+        distance_km, duration_min, duration_text, route_type, geometry_coords = get_road_route_full(
             payload.current_latitude,
             payload.current_longitude,
             payload.destination_latitude,
@@ -482,6 +508,15 @@ def calculate_distance(payload: DistanceRequest):
                     f"Alarm will trigger at {payload.alert_distance} km."
                 )
 
+        cum_rem = compute_cumulative_remaining(geometry_coords) if geometry_coords else None
+        route_meta = {
+            "point_count": len(geometry_coords) if geometry_coords else 0,
+            "total_distance_km": distance_km,
+            "total_duration_min": duration_min,
+            "route_type": route_type,
+            "cached_at": time.time(),
+        }
+
         return DistanceResponse(
             distance_km=distance_km,
             road_distance_km=distance_km if is_verified_road else None,
@@ -501,6 +536,9 @@ def calculate_distance(payload: DistanceRequest):
             calculation_timestamp=time.time(),
             calculation_source=calc_source,
             is_valid=is_verified_road,
+            route_geometry=geometry_coords,
+            cumulative_remaining_km=cum_rem,
+            route_metadata=route_meta,
         )
 
     except Exception as exc:
@@ -575,6 +613,67 @@ def get_active_trip_status(trip_id: str = "active-trip"):
     if not status:
         return {"active": False}
     return {"active": True, **status}
+
+
+class CacheRouteRequest(BaseModel):
+    start_latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    start_longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    destination_latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    destination_longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    destination_name: Optional[str] = "Destination"
+    alert_distance: float = 2.5
+
+
+@app.post("/api/trip/cache-route")
+@app.get("/api/trip/cache-route")
+def cache_trip_route_endpoint(
+    payload: Optional[CacheRouteRequest] = None,
+    start_lat: Optional[float] = None,
+    start_lng: Optional[float] = None,
+    dest_lat: Optional[float] = None,
+    dest_lng: Optional[float] = None,
+    destination_name: Optional[str] = "Destination",
+    alert_distance: float = 2.5,
+):
+    """
+    Computes driving road route geometry, segment coordinates, cumulative remaining
+    distances, and metadata for offline trip caching.
+    """
+    s_lat = (payload.start_latitude if payload and payload.start_latitude is not None else start_lat)
+    s_lng = (payload.start_longitude if payload and payload.start_longitude is not None else start_lng)
+    d_lat = (payload.destination_latitude if payload and payload.destination_latitude is not None else dest_lat)
+    d_lng = (payload.destination_longitude if payload and payload.destination_longitude is not None else dest_lng)
+    d_name = (payload.destination_name if payload and payload.destination_name else destination_name) or "Destination"
+    a_dist = (payload.alert_distance if payload and payload.alert_distance else alert_distance)
+
+    if s_lat is None or s_lng is None or d_lat is None or d_lng is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing required coordinates: start_latitude, start_longitude, destination_latitude, destination_longitude"
+        )
+
+    distance_km, duration_min, duration_text, route_type, geometry_coords = get_road_route_full(
+        s_lat, s_lng, d_lat, d_lng
+    )
+    cum_rem = compute_cumulative_remaining(geometry_coords) if geometry_coords else []
+
+    return {
+        "success": True,
+        "destination_name": d_name,
+        "destination_latitude": d_lat,
+        "destination_longitude": d_lng,
+        "start_latitude": s_lat,
+        "start_longitude": s_lng,
+        "alert_distance_km": a_dist,
+        "total_distance_km": distance_km,
+        "total_duration_min": duration_min,
+        "total_duration_text": duration_text,
+        "route_type": route_type,
+        "point_count": len(geometry_coords) if geometry_coords else 0,
+        "coordinates": geometry_coords or [],
+        "cumulative_remaining_km": cum_rem,
+        "cached_at": time.time(),
+    }
 
 
 @app.get("/calculate-distance", response_model=DistanceResponse)

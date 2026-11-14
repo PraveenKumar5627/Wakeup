@@ -216,6 +216,203 @@ public class TripTrackingService extends Service {
         }
     }
 
+    public static class OfflineMatchResult {
+        public final double remainingRoadKm;
+        public final double crossTrackKm;
+        public final boolean isOffRoute;
+        public final int segmentIndex;
+
+        public OfflineMatchResult(double remainingRoadKm, double crossTrackKm, boolean isOffRoute, int segmentIndex) {
+            this.remainingRoadKm = remainingRoadKm;
+            this.crossTrackKm = crossTrackKm;
+            this.isOffRoute = isOffRoute;
+            this.segmentIndex = segmentIndex;
+        }
+    }
+
+    public static class CachedRoute {
+        public final double destLat;
+        public final double destLng;
+        public final String destName;
+        public final double alertDistanceKm;
+        public final double totalDistanceKm;
+        public final double[] lats;
+        public final double[] lngs;
+        public final double[] cumulativeRemainingKm;
+        public final long cachedTimestamp;
+
+        public CachedRoute(
+            double destLat, double destLng, String destName, double alertDistanceKm,
+            double totalDistanceKm, double[] lats, double[] lngs,
+            double[] cumulativeRemainingKm, long cachedTimestamp
+        ) {
+            this.destLat = destLat;
+            this.destLng = destLng;
+            this.destName = destName != null ? destName : "Destination";
+            this.alertDistanceKm = alertDistanceKm;
+            this.totalDistanceKm = totalDistanceKm;
+            this.lats = lats;
+            this.lngs = lngs;
+            this.cumulativeRemainingKm = cumulativeRemainingKm;
+            this.cachedTimestamp = cachedTimestamp;
+        }
+
+        public OfflineMatchResult matchLocation(double curLat, double curLng) {
+            if (lats == null || lngs == null || lats.length < 2) {
+                double straightKm = TripTrackingService.calculateHaversineStatic(curLat, curLng, destLat, destLng);
+                return new OfflineMatchResult(straightKm, straightKm, true, 0);
+            }
+
+            int n = lats.length;
+            double minCrossTrackKm = Double.MAX_VALUE;
+            int bestSegIndex = 0;
+            double bestU = 0.0;
+            double bestRemainingKm = (cumulativeRemainingKm != null && cumulativeRemainingKm.length > 0)
+                ? cumulativeRemainingKm[0] : 0.0;
+
+            double straightToDest = TripTrackingService.calculateHaversineStatic(curLat, curLng, destLat, destLng);
+
+            for (int i = 0; i < n - 1; i++) {
+                double lat1 = lats[i];
+                double lon1 = lngs[i];
+                double lat2 = lats[i + 1];
+                double lon2 = lngs[i + 1];
+
+                double midLatRad = Math.toRadians((lat1 + lat2) / 2.0);
+                double cosLat = Math.cos(midLatRad);
+
+                double dx = (lon2 - lon1) * cosLat;
+                double dy = lat2 - lat1;
+                double px = (curLng - lon1) * cosLat;
+                double py = curLat - lat1;
+
+                double segLenSq = dx * dx + dy * dy;
+                double u = 0.0;
+                if (segLenSq > 1e-12) {
+                    u = (px * dx + py * dy) / segLenSq;
+                    if (u < 0.0) u = 0.0;
+                    else if (u > 1.0) u = 1.0;
+                }
+
+                double projLat = lat1 + u * (lat2 - lat1);
+                double projLon = lon1 + u * (lon2 - lon1);
+
+                double crossDist = TripTrackingService.calculateHaversineStatic(curLat, curLng, projLat, projLon);
+                if (crossDist < minCrossTrackKm) {
+                    minCrossTrackKm = crossDist;
+                    bestSegIndex = i;
+                    bestU = u;
+
+                    double segDistance = TripTrackingService.calculateHaversineStatic(lat1, lon1, lat2, lon2);
+                    double remNext = (cumulativeRemainingKm != null && i + 1 < cumulativeRemainingKm.length)
+                        ? cumulativeRemainingKm[i + 1] : 0.0;
+                    double remainingFromSeg = (1.0 - u) * segDistance + remNext;
+                    bestRemainingKm = Math.round(remainingFromSeg * 100.0) / 100.0;
+                }
+            }
+
+            if (straightToDest <= 0.3) {
+                bestRemainingKm = Math.min(bestRemainingKm, straightToDest);
+            }
+
+            boolean isOffRoute = (minCrossTrackKm > 1.5);
+            return new OfflineMatchResult(Math.max(0.0, bestRemainingKm), Math.round(minCrossTrackKm * 1000.0) / 1000.0, isOffRoute, bestSegIndex);
+        }
+    }
+
+    public static final String ROUTE_CACHE_FILE = "active_trip_route.json";
+
+    public static CachedRoute parseCachedRouteJson(String jsonStr) {
+        if (jsonStr == null || jsonStr.trim().isEmpty()) return null;
+        try {
+            JSONObject obj = new JSONObject(jsonStr);
+            double dLat = obj.optDouble("dest_lat", obj.optDouble("destination_latitude", 0.0));
+            double dLng = obj.optDouble("dest_lng", obj.optDouble("destination_longitude", 0.0));
+            String dName = obj.optString("dest_name", obj.optString("destination_name", "Destination"));
+            double alertDist = obj.optDouble("alert_distance_km", obj.optDouble("alert_distance", 2.5));
+            double totalDist = obj.optDouble("total_distance_km", obj.optDouble("distance_km", 0.0));
+            long timestamp = obj.optLong("cached_timestamp", System.currentTimeMillis());
+
+            org.json.JSONArray coordsArr = obj.optJSONArray("coordinates");
+            if (coordsArr == null) coordsArr = obj.optJSONArray("route_geometry");
+            if (coordsArr == null || coordsArr.length() < 2) return null;
+
+            int len = coordsArr.length();
+            double[] lats = new double[len];
+            double[] lngs = new double[len];
+            for (int i = 0; i < len; i++) {
+                org.json.JSONArray pt = coordsArr.getJSONArray(i);
+                lngs[i] = pt.getDouble(0);
+                lats[i] = pt.getDouble(1);
+            }
+
+            double[] cumRem = new double[len];
+            org.json.JSONArray cumArr = obj.optJSONArray("cumulative_remaining_km");
+            if (cumArr != null && cumArr.length() == len) {
+                for (int i = 0; i < len; i++) {
+                    cumRem[i] = cumArr.getDouble(i);
+                }
+            } else {
+                double total = 0.0;
+                for (int i = len - 2; i >= 0; i--) {
+                    total += calculateHaversineStatic(lats[i], lngs[i], lats[i + 1], lngs[i + 1]);
+                    cumRem[i] = Math.round(total * 1000.0) / 1000.0;
+                }
+                cumRem[len - 1] = 0.0;
+            }
+
+            return new CachedRoute(dLat, dLng, dName, alertDist, totalDist, lats, lngs, cumRem, timestamp);
+        } catch (Exception e) {
+            Log.w(TAG, "parseCachedRouteJson warning: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public static void saveCachedRouteToFile(Context context, String jsonStr) {
+        if (context == null || jsonStr == null) return;
+        try {
+            java.io.File file = new java.io.File(context.getFilesDir(), ROUTE_CACHE_FILE);
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(file)) {
+                fos.write(jsonStr.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "saveCachedRouteToFile failed: " + e.getMessage());
+        }
+    }
+
+    public static CachedRoute loadCachedRouteFromFile(Context context) {
+        if (context == null) return null;
+        try {
+            java.io.File file = new java.io.File(context.getFilesDir(), ROUTE_CACHE_FILE);
+            if (!file.exists()) return null;
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(file);
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(fis, StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+                return parseCachedRouteJson(sb.toString());
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "loadCachedRouteFromFile error: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public static void saveCachedRouteStatic(Context context, String jsonStr) {
+        if (jsonStr == null || jsonStr.trim().isEmpty()) return;
+        saveCachedRouteToFile(context, jsonStr);
+        TripTrackingService instance = activeInstance;
+        if (instance != null) {
+            CachedRoute route = parseCachedRouteJson(jsonStr);
+            if (route != null) {
+                instance.cachedRoute = route;
+                Log.i(TAG, String.format(Locale.US,
+                    "Saved active highway route to cache: Dest=%s (%.6f, %.6f), Points=%d, RoadDist=%.2f km",
+                    route.destName, route.destLat, route.destLng, route.lats.length, route.totalDistanceKm));
+            }
+        }
+    }
+
     private static volatile TripSnapshot latestSnapshot = new TripSnapshot(
         false, 0.0, 0.0, 0.0f, 0.0f, 0L, "", 0.0, 0.0, 0.0, 3.0, 0.0, "", "", "road", false, false, "Not started", false, 0.0, 0.0, "Destination", false, 0L, false
     );
@@ -256,6 +453,7 @@ public class TripTrackingService extends Service {
     private volatile Double startLat = null;
     private volatile Double startLng = null;
     private volatile String backendUrl = "http://10.0.2.2:8000";
+    private volatile CachedRoute cachedRoute = null;
 
     // Accumulated Travelled Distance State (Consecutive movement summation)
     private volatile double accumulatedTravelledKm = 0.0;
@@ -278,6 +476,7 @@ public class TripTrackingService extends Service {
     private volatile double lastNetworkQueryLng = 0.0;
     private volatile boolean isQueryingBackend = false;
     private final java.util.concurrent.atomic.AtomicLong routeQuerySeq = new java.util.concurrent.atomic.AtomicLong(0);
+    private volatile long lastAppliedRouteSeq = 0L;
 
     // Alarm & Lifecycle State
     private volatile boolean hasAlarmTriggered = false;
@@ -314,6 +513,13 @@ public class TripTrackingService extends Service {
         enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
 
         try {
+            cachedRoute = loadCachedRouteFromFile(this);
+            if (cachedRoute != null) {
+                Log.i(TAG, "onCreate: Restored cached highway route: points=" + cachedRoute.lats.length + ", dest=" + cachedRoute.destName);
+            }
+        } catch (Exception ignored) {}
+
+        try {
             IntentFilter filter = new IntentFilter("com.Praveen.Arrivo.EXPIRE_SNOOZE");
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(snoozeBroadcastReceiver, filter, Context.RECEIVER_EXPORTED);
@@ -343,10 +549,19 @@ public class TripTrackingService extends Service {
     private static final String KEY_IS_SNOOZED = "key_is_snoozed";
     private static final String KEY_SNOOZE_EXPIRATION = "key_snooze_expiration";
     private static final String KEY_SNOOZE_START = "key_snooze_start";
+    private static final String KEY_ROUTE_TYPE = "key_route_type";
+    private static final String KEY_CUR_LAT = "key_cur_lat";
+    private static final String KEY_CUR_LNG = "key_cur_lng";
+    private static final String KEY_CUR_ACCURACY = "key_cur_accuracy";
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.d(TAG, "onStartCommand invoked with startId: " + startId + ", intent: " + intent);
+
+        // Ensure active trip state is restored if service was recreated or called while uninitialized
+        if (!isRunning && (intent == null || !ACTION_STOP.equals(intent.getAction()))) {
+            restoreTripStateFromPreferences();
+        }
 
         // 1. Notification action to stop alarm sound without reopening app
         if (intent != null && ACTION_STOP_ALARM.equals(intent.getAction())) {
@@ -440,6 +655,17 @@ public class TripTrackingService extends Service {
             if (intent.hasExtra("EXTRA_ALARM_TONE")) {
                 String tone = intent.getStringExtra("EXTRA_ALARM_TONE");
                 AlarmPlayer.saveTonePreference(this, tone);
+            }
+            if (intent.hasExtra("EXTRA_CACHED_ROUTE_JSON")) {
+                String routeJson = intent.getStringExtra("EXTRA_CACHED_ROUTE_JSON");
+                if (routeJson != null && !routeJson.trim().isEmpty()) {
+                    CachedRoute cr = parseCachedRouteJson(routeJson);
+                    if (cr != null) {
+                        cachedRoute = cr;
+                        saveCachedRouteToFile(this, routeJson);
+                        Log.i(TAG, "Cached highway route updated from Intent extra: points=" + cr.lats.length);
+                    }
+                }
             }
 
             if (!isSameTrip) {
@@ -685,6 +911,10 @@ public class TripTrackingService extends Service {
             editor.putBoolean(KEY_IS_SNOOZED, isSnoozed);
             editor.putLong(KEY_SNOOZE_EXPIRATION, snoozeExpirationTimestamp);
             editor.putLong(KEY_SNOOZE_START, snoozeStartTimestamp);
+            editor.putString(KEY_ROUTE_TYPE, currentRouteType != null ? currentRouteType : "road");
+            editor.putFloat(KEY_CUR_LAT, (float) curLatitude);
+            editor.putFloat(KEY_CUR_LNG, (float) curLongitude);
+            editor.putFloat(KEY_CUR_ACCURACY, curAccuracy);
             editor.apply();
         } catch (Exception e) {
             Log.w(TAG, "Failed to save trip state to SharedPreferences: " + e.getMessage());
@@ -720,6 +950,11 @@ public class TripTrackingService extends Service {
             isSnoozed = prefs.getBoolean(KEY_IS_SNOOZED, false);
             snoozeExpirationTimestamp = prefs.getLong(KEY_SNOOZE_EXPIRATION, 0L);
             snoozeStartTimestamp = prefs.getLong(KEY_SNOOZE_START, 0L);
+            currentRouteType = prefs.getString(KEY_ROUTE_TYPE, "road");
+            curLatitude = (double) prefs.getFloat(KEY_CUR_LAT, 0.0f);
+            curLongitude = (double) prefs.getFloat(KEY_CUR_LNG, 0.0f);
+            curAccuracy = prefs.getFloat(KEY_CUR_ACCURACY, 5.0f);
+            isRunning = true;
 
             long now = System.currentTimeMillis();
             if (isSnoozed) {
@@ -779,11 +1014,20 @@ public class TripTrackingService extends Service {
         lastNetworkQueryLng = 0.0;
         hasAlarmTriggered = false;
         isAlarmSilenced = false;
+        lastAppliedRouteSeq = 0L;
+        routeQuerySeq.set(0);
     }
 
     public static void updateTripConfig(
         double dLat, double dLng, String dName, double alertDist,
         Double sLat, Double sLng, String bUrl
+    ) {
+        updateTripConfig(dLat, dLng, dName, alertDist, sLat, sLng, bUrl, null);
+    }
+
+    public static void updateTripConfig(
+        double dLat, double dLng, String dName, double alertDist,
+        Double sLat, Double sLng, String bUrl, String cachedRouteJson
     ) {
         TripTrackingService instance = activeInstance;
         if (instance != null) {
@@ -799,7 +1043,19 @@ public class TripTrackingService extends Service {
             if (sLng != null) instance.startLng = sLng;
             if (bUrl != null && !bUrl.trim().isEmpty()) instance.backendUrl = bUrl;
 
-            if (!isSameTrip) {
+            if (cachedRouteJson != null && !cachedRouteJson.trim().isEmpty()) {
+                try {
+                    CachedRoute cr = parseCachedRouteJson(cachedRouteJson);
+                    if (cr != null) {
+                        instance.cachedRoute = cr;
+                        saveCachedRouteToFile(instance, cachedRouteJson);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "updateTripConfig: failed to parse cachedRouteJson: " + e.getMessage());
+                }
+            }
+
+            if (!isSameTrip || instance.hasAlarmTriggered) {
                 instance.resetTripMetrics();
                 Log.i(TAG, String.format(Locale.US,
                     "Trip config updated: Dest=%s (%.6f, %.6f), Alert=%.1fkm",
@@ -964,6 +1220,14 @@ public class TripTrackingService extends Service {
     private void queryBackendRouteAndEvaluate(double curLat, double curLng, long currentSeq) {
         if (Math.abs(destLat) < 0.0001 && Math.abs(destLng) < 0.0001) return;
 
+        // Skip executing this queued query if a newer GPS fix was already dispatched
+        if (currentSeq < routeQuerySeq.get()) {
+            Log.d(TAG, String.format(Locale.US,
+                "Pre-empting obsolete route query before network dispatch (Seq %d < Latest %d)",
+                currentSeq, routeQuerySeq.get()));
+            return;
+        }
+
         double distKm = -1.0;
         boolean alert = false;
         double durMin = 0.0;
@@ -1035,6 +1299,19 @@ public class TripTrackingService extends Service {
                             routeType = jsonResponse.getString("route_type");
                         }
                         routeFound = true;
+
+                        // Save route geometry to persistent cache if returned by backend
+                        if (jsonResponse.has("route_geometry") && !jsonResponse.isNull("route_geometry")) {
+                            try {
+                                CachedRoute cr = parseCachedRouteJson(jsonResponse.toString());
+                                if (cr != null) {
+                                    cachedRoute = cr;
+                                    saveCachedRouteToFile(getApplicationContext(), jsonResponse.toString());
+                                    Log.i(TAG, "Saved backend route geometry to cache: points=" + cr.lats.length);
+                                }
+                            } catch (Exception ignored) {}
+                        }
+
                         Log.i(TAG, String.format(Locale.US,
                             "Backend Distance (Seq %d): %.2f km (%s) | Travelled: %.2f km | Duration: %s",
                             currentSeq, distKm, routeType, accumulatedTravelledKm, durText));
@@ -1049,9 +1326,9 @@ public class TripTrackingService extends Service {
         // Direct OSRM fallback if backend is unreachable
         if (!routeFound) {
             String[] osrmMirrors = new String[] {
-                String.format(Locale.US, "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=false",
+                String.format(Locale.US, "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
                     curLng, curLat, destLng, destLat),
-                String.format(Locale.US, "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=false",
+                String.format(Locale.US, "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
                     curLng, curLat, destLng, destLat)
             };
 
@@ -1082,6 +1359,31 @@ public class TripTrackingService extends Service {
                                 durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
                                 routeType = "road";
                                 routeFound = true;
+
+                                // Auto-cache route geometry from direct OSRM
+                                try {
+                                    if (primary.has("geometry")) {
+                                        JSONObject geom = primary.getJSONObject("geometry");
+                                        org.json.JSONArray coords = geom.optJSONArray("coordinates");
+                                        if (coords != null && coords.length() > 1) {
+                                            JSONObject cacheObj = new JSONObject();
+                                            cacheObj.put("dest_lat", destLat);
+                                            cacheObj.put("dest_lng", destLng);
+                                            cacheObj.put("dest_name", destName);
+                                            cacheObj.put("alert_distance_km", alertDistanceKm);
+                                            cacheObj.put("total_distance_km", distKm);
+                                            cacheObj.put("coordinates", coords);
+                                            cacheObj.put("cached_timestamp", System.currentTimeMillis());
+                                            CachedRoute cr = parseCachedRouteJson(cacheObj.toString());
+                                            if (cr != null) {
+                                                cachedRoute = cr;
+                                                saveCachedRouteToFile(getApplicationContext(), cacheObj.toString());
+                                                Log.i(TAG, "Cached direct OSRM route geometry: points=" + cr.lats.length);
+                                            }
+                                        }
+                                    }
+                                } catch (Exception ignored) {}
+
                                 Log.i(TAG, String.format(Locale.US,
                                     "Direct OSRM Distance (Seq %d): %.2f km (road) | Duration: %s",
                                     currentSeq, distKm, durText));
@@ -1095,6 +1397,28 @@ public class TripTrackingService extends Service {
             }
         }
 
+        // Reliable offline route matching using cached highway polyline
+        if (!routeFound) {
+            if (cachedRoute != null && (Math.abs(cachedRoute.destLat - destLat) < 0.015 && Math.abs(cachedRoute.destLng - destLng) < 0.015)) {
+                OfflineMatchResult match = cachedRoute.matchLocation(curLat, curLng);
+                if (!match.isOffRoute) {
+                    distKm = match.remainingRoadKm;
+                    durMin = Math.round(Math.max(1.0, (distKm / 45.0) * 60.0) * 10.0) / 10.0;
+                    int totalMins = (int) Math.round(durMin);
+                    durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
+                    routeType = "cached_road";
+                    routeFound = true;
+                    Log.i(TAG, String.format(Locale.US,
+                        "Offline Cached Highway Route (Seq %d): %.2f km (cached_road, crossTrack: %.1fm) | Travelled: %.2f km | Duration: %s",
+                        currentSeq, distKm, match.crossTrackKm * 1000.0, accumulatedTravelledKm, durText));
+                } else {
+                    Log.w(TAG, String.format(Locale.US,
+                        "Offline Route Match: User off-route by %.2f km (> 1.5 km). Falling back to straight_line.",
+                        match.crossTrackKm));
+                }
+            }
+        }
+
         // Complete offline fallback: Straight-line Haversine distance
         if (!routeFound) {
             double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
@@ -1103,14 +1427,17 @@ public class TripTrackingService extends Service {
             int totalMins = (int) Math.round(durMin);
             durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
             routeType = "straight_line";
-            Log.i(TAG, String.format(Locale.US, "Offline Direct Fallback: %.2f km (straight_line)", distKm));
+            Log.i(TAG, String.format(Locale.US, "Offline Direct Fallback (No cached road): %.2f km (straight_line)", distKm));
         }
 
-        // STALE RESPONSE PROTECTION: Discard response if a newer GPS fix was dispatched while this was computing
-        if (currentSeq < routeQuerySeq.get()) {
-            Log.d(TAG, String.format(Locale.US,
-                "Discarded stale route query response (Seq %d < Latest %d)", currentSeq, routeQuerySeq.get()));
-            return;
+        // STALE RESPONSE PROTECTION: Discard response only if a newer response was ALREADY applied
+        synchronized (this) {
+            if (currentSeq <= lastAppliedRouteSeq) {
+                Log.d(TAG, String.format(Locale.US,
+                    "Discarded stale out-of-order route query response (Seq %d <= LastApplied %d)", currentSeq, lastAppliedRouteSeq));
+                return;
+            }
+            lastAppliedRouteSeq = currentSeq;
         }
 
         long now = System.currentTimeMillis();
@@ -1156,16 +1483,16 @@ public class TripTrackingService extends Service {
         boolean isAccuracyAcceptable = (curAccuracy <= 0 || curAccuracy <= 100.0f);
 
         // Authoritative Road Distance Threshold Check:
-        // STRICT REQUIREMENT: Only verified road route distance ("road".equals(currentRouteType))
+        // STRICT REQUIREMENT: Only verified road route distance ("road" or "cached_road")
         // can satisfy the alarm threshold.
         // Unverified straight-line fallback distance must NEVER trigger an alarm!
-        boolean isRoadRouteVerified = "road".equals(currentRouteType) && currentRemainingRoadKm > 0;
+        boolean isRoadRouteVerified = ("road".equals(currentRouteType) || "cached_road".equals(currentRouteType)) && currentRemainingRoadKm >= 0.0;
         boolean isWithinThreshold = isRoadRouteVerified && (currentRemainingRoadKm <= alertDistanceKm);
 
         if (!isWithinThreshold) {
             // User is currently above/outside the alarm threshold.
-            // Reset hasAlarmTriggered so that when user approaches destination, it triggers fresh.
-            if (hasAlarmTriggered && !isSnoozed) {
+            // Reset hasAlarmTriggered and isAlarmSilenced so that when user approaches destination, it triggers fresh.
+            if (!isSnoozed) {
                 hasAlarmTriggered = false;
                 isAlarmSilenced = false;
             }
@@ -1204,6 +1531,8 @@ public class TripTrackingService extends Service {
         double finalInitialKm = Math.max(initialTotalRoadKm, currentRemainingRoadKm + accumulatedTravelledKm);
         boolean alarmActive = hasAlarmTriggered && !isSnoozed && !isAlarmSilenced;
         boolean alarmPlaying = AlarmPlayer.getInstance(this).isPlaying();
+        boolean isRoadRouteVerified = ("road".equals(currentRouteType) || "cached_road".equals(currentRouteType));
+        boolean isWithinThreshold = isRoadRouteVerified && currentRemainingRoadKm >= 0.0 && currentRemainingRoadKm <= alertDistanceKm;
 
         TripSnapshot snapshot = new TripSnapshot(
             isRunning,
@@ -1222,7 +1551,7 @@ public class TripTrackingService extends Service {
             etaText,
             currentRouteType,
             alarmActive,
-            ("road".equals(currentRouteType) && currentRemainingRoadKm > 0 && currentRemainingRoadKm <= alertDistanceKm),
+            isWithinThreshold,
             lastUpdateFormatted,
             true,
             destLat,
@@ -1256,7 +1585,7 @@ public class TripTrackingService extends Service {
         updateNotification(notifTitle, notifText);
     }
 
-    private double calculateHaversineKm(double lat1, double lon1, double lat2, double lon2) {
+    public static double calculateHaversineStatic(double lat1, double lon1, double lat2, double lon2) {
         if (Math.abs(lat1 - lat2) < 0.00005 && Math.abs(lon1 - lon2) < 0.00005) {
             return 0.0;
         }
@@ -1269,6 +1598,10 @@ public class TripTrackingService extends Service {
         double c = 2.0 * Math.atan2(Math.sqrt(Math.min(1.0, Math.max(0.0, a))),
                                     Math.sqrt(Math.max(0.0, 1.0 - a)));
         return Math.round(R * c * 100.0) / 100.0;
+    }
+
+    private double calculateHaversineKm(double lat1, double lon1, double lat2, double lon2) {
+        return calculateHaversineStatic(lat1, lon1, lat2, lon2);
     }
 
     private void enterForeground(String title, String text) {

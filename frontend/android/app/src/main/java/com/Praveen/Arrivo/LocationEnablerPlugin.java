@@ -115,7 +115,7 @@ public class LocationEnablerPlugin extends Plugin {
         ret.put("remainingDistanceKm", s.remainingDistanceKm);
         ret.put("roadDistanceKm", s.remainingDistanceKm);
         ret.put("distanceKm", s.remainingDistanceKm);
-        ret.put("isValid", "road".equals(s.routeType));
+        ret.put("isValid", "road".equals(s.routeType) || "cached_road".equals(s.routeType));
         ret.put("initialDistanceKm", s.initialDistanceKm);
         ret.put("alertDistanceKm", s.alertDistanceKm);
         ret.put("durationMin", s.durationMin);
@@ -222,8 +222,12 @@ public class LocationEnablerPlugin extends Plugin {
             Double startLng = call.getDouble("startLng");
             String backendUrl = call.getString("backendUrl", "http://10.0.2.2:8000");
             String alarmTone = call.getString("alarmTone");
+            String cachedRouteJson = call.getString("cachedRouteJson");
             if (alarmTone != null && !alarmTone.trim().isEmpty()) {
                 AlarmPlayer.saveTonePreference(getContext(), alarmTone);
+            }
+            if (cachedRouteJson != null && !cachedRouteJson.trim().isEmpty()) {
+                TripTrackingService.saveCachedRouteStatic(getContext(), cachedRouteJson.trim());
             }
 
             // If service is already active in foreground, update trip configuration directly
@@ -232,7 +236,8 @@ public class LocationEnablerPlugin extends Plugin {
                     TripTrackingService.updateTripConfig(
                         destLat, destLng, destName,
                         alertDistance != null ? alertDistance : 3.0,
-                        startLat, startLng, backendUrl
+                        startLat, startLng, backendUrl,
+                        cachedRouteJson
                     );
                 }
                 TripTrackingService.updateActiveNotification(getContext(), title, text);
@@ -255,6 +260,7 @@ public class LocationEnablerPlugin extends Plugin {
             if (startLng != null) intent.putExtra(TripTrackingService.EXTRA_START_LNG, startLng);
             if (backendUrl != null) intent.putExtra(TripTrackingService.EXTRA_BACKEND_URL, backendUrl);
             if (alarmTone != null && !alarmTone.trim().isEmpty()) intent.putExtra("EXTRA_ALARM_TONE", alarmTone.trim());
+            if (cachedRouteJson != null && !cachedRouteJson.trim().isEmpty()) intent.putExtra("EXTRA_CACHED_ROUTE_JSON", cachedRouteJson.trim());
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 try {
@@ -308,6 +314,23 @@ public class LocationEnablerPlugin extends Plugin {
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Could not update tracking notification: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void cacheTripRoute(PluginCall call) {
+        try {
+            String cachedRouteJson = call.getString("cachedRouteJson");
+            if (cachedRouteJson != null && !cachedRouteJson.trim().isEmpty()) {
+                TripTrackingService.saveCachedRouteStatic(getContext(), cachedRouteJson.trim());
+                JSObject ret = new JSObject();
+                ret.put("cached", true);
+                call.resolve(ret);
+            } else {
+                call.reject("Missing cachedRouteJson parameter");
+            }
+        } catch (Exception e) {
+            call.reject("Could not cache trip route: " + e.getMessage());
         }
     }
 
