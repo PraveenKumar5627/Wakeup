@@ -17,12 +17,26 @@ import urllib.parse
 import urllib.request
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, AliasChoices
 
 # Ensure backend directory is in python path for absolute imports regardless of invocation cwd
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
+
+# Initialize Custom Offline A* Routing Engine
+_OFFLINE_ROUTER = None
+try:
+    _dist_dir = os.path.join(_BACKEND_DIR, "offline_routing", "dist")
+    _roads_bin = os.path.join(_dist_dir, "india_roads.bin")
+    _spatial_bin = os.path.join(_dist_dir, "india_spatial_index.bin")
+    if os.path.exists(_roads_bin) and os.path.exists(_spatial_bin):
+        from offline_routing.astar_router import AStarRouter
+        _OFFLINE_ROUTER = AStarRouter(_roads_bin, _spatial_bin)
+        logging.info("Offline AStarRouter loaded successfully in backend.")
+except Exception as _e:
+    logging.warning("Offline AStarRouter initialization notice: %s", _e)
 
 # -----------------------------------------------------------------------------
 # 1. Initialize FastAPI Application
@@ -315,6 +329,16 @@ def get_road_route_full(
             cached_time, cached_dist, cached_dur, cached_text, cached_type, cached_coords = entry
             if now - cached_time < _CACHE_TTL_SECONDS:
                 return cached_dist, cached_dur, cached_text, cached_type, cached_coords
+
+    # 1. Custom A* Routing Engine using local India road graph (100% offline, 0ms latency)
+    if _OFFLINE_ROUTER is not None and getattr(_OFFLINE_ROUTER, "is_loaded", False):
+        try:
+            res = _OFFLINE_ROUTER.route_astar(lat1, lon1, lat2, lon2)
+            if res.success and res.distance_km > 0:
+                _ROUTING_CACHE[cache_key] = (now, res.distance_km, res.duration_min, res.duration_text, "road", res.coordinates)
+                return res.distance_km, res.duration_min, res.duration_text, "road", res.coordinates
+        except Exception as _r_err:
+            logging.debug("Local AStarRouter evaluation notice: %s", _r_err)
 
     # List of OSRM routing servers with overview=full & geometries=geojson for route polyline caching
     routing_urls = [
@@ -1143,6 +1167,56 @@ def search_places(
 def api_health():
     """Alias for /health check."""
     return {"status": "healthy"}
+
+
+# -----------------------------------------------------------------------------
+# 9. Offline India Road Graph Download & Manifest Endpoints
+# -----------------------------------------------------------------------------
+OFFLINE_GRAPH_DIR = os.path.join(_BACKEND_DIR, "offline_routing", "dist")
+
+@app.get("/api/offline/graph/manifest.json")
+def get_graph_manifest():
+    manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
+    if not os.path.exists(manifest_path):
+        raise HTTPException(status_code=404, detail="Manifest not found")
+    return FileResponse(manifest_path, media_type="application/json")
+
+
+@app.get("/api/offline/graph/metadata.json")
+def get_graph_metadata():
+    meta_path = os.path.join(OFFLINE_GRAPH_DIR, "metadata.json")
+    if not os.path.exists(meta_path):
+        raise HTTPException(status_code=404, detail="Metadata not found")
+    return FileResponse(meta_path, media_type="application/json")
+
+
+@app.get("/api/offline/graph/india_roads.bin")
+def download_roads_bin():
+    roads_path = os.path.join(OFFLINE_GRAPH_DIR, "india_roads.bin")
+    if not os.path.exists(roads_path):
+        raise HTTPException(status_code=404, detail="india_roads.bin not found")
+    return FileResponse(roads_path, media_type="application/octet-stream", filename="india_roads.bin")
+
+
+@app.get("/api/offline/graph/india_spatial_index.bin")
+def download_spatial_bin():
+    spatial_path = os.path.join(OFFLINE_GRAPH_DIR, "india_spatial_index.bin")
+    if not os.path.exists(spatial_path):
+        raise HTTPException(status_code=404, detail="india_spatial_index.bin not found")
+    return FileResponse(spatial_path, media_type="application/octet-stream", filename="india_spatial_index.bin")
+
+
+@app.get("/api/offline/graph/status")
+def get_graph_package_status():
+    manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
+    if not os.path.exists(manifest_path):
+        return {"ready": False, "status": "not_built"}
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        return {"ready": True, "status": "ready", "manifest": manifest}
+    except Exception as e:
+        return {"ready": False, "error": str(e)}
 
 
 if __name__ == "__main__":

@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build files
+dist/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# India OpenStreetMap road data
+*.osm.pbf
+*.pbf
+
+# Generated road graph
+india-road-graph-data/
