@@ -181,6 +181,25 @@ export default function App() {
     updateTrackingNotification,
   } = useLocationPermission();
 
+  // ── Auto Background Offline Road Graph Download (First Launch) ───────────
+  useEffect(() => {
+    if (isNative && LocationEnabler && typeof LocationEnabler.getGraphStatus === 'function') {
+      (async () => {
+        try {
+          const status = await LocationEnabler.getGraphStatus();
+          if (!status || !status.isReady) {
+            console.log('[Arraivo] Initializing offline India road graph download in background...');
+            LocationEnabler.downloadGraph({ backendUrl: BACKEND_URL }).catch((e) => {
+              console.warn('[Arraivo] Background graph download notice:', e);
+            });
+          }
+        } catch (err) {
+          console.warn('[Arraivo] Graph status check notice:', err);
+        }
+      })();
+    }
+  }, [isNative]);
+
   // ── Load past trips on startup ───────────────────────────────────────────
   useEffect(() => {
     const loadTrips = async () => {
