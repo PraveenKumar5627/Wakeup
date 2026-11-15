@@ -509,6 +509,18 @@ public class TripTrackingService extends Service {
         backgroundExecutor = Executors.newSingleThreadExecutor();
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
 
+        // Preload offline A* road graph asynchronously
+        backgroundExecutor.execute(() -> {
+            try {
+                AStarRouter router = AStarRouter.getInstance(getApplicationContext());
+                if (router != null && router.isLoaded()) {
+                    Log.i(TAG, "Offline AStarRouter preloaded successfully on Service start");
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Notice preloading AStarRouter: " + e.getMessage());
+            }
+        });
+
         createNotificationChannels();
         enterForeground(DEFAULT_TITLE, DEFAULT_TEXT);
 
@@ -1214,7 +1226,7 @@ public class TripTrackingService extends Service {
     }
 
     /**
-     * Dispatches an asynchronous HTTP POST to the backend /calculate-distance or direct OSRM fallback.
+     * Computes road distance via native offline A* graph engine or backend /calculate-distance.
      * Guaranteed to use the user's latest GPS fix and discards any stale in-flight response.
      */
     private void queryBackendRouteAndEvaluate(double curLat, double curLng, long currentSeq) {
@@ -1235,112 +1247,89 @@ public class TripTrackingService extends Service {
         String routeType = "road";
         boolean routeFound = false;
 
-        // Try candidate backend URLs. On Android emulator, 10.0.2.2 points to host PC.
-        java.util.List<String> candidateUrls = new java.util.ArrayList<>();
-        if (backendUrl != null && !backendUrl.trim().isEmpty() && !backendUrl.contains("localhost") && !backendUrl.contains("127.0.0.1")) {
-            candidateUrls.add(backendUrl);
-        }
-        candidateUrls.add("http://10.0.2.2:8000");
-        candidateUrls.add("http://localhost:8000");
-        if (backendUrl != null && !candidateUrls.contains(backendUrl)) {
-            candidateUrls.add(backendUrl);
-        }
+        // 1. Native Offline A* Pathfinding (Custom Zero-Network Graph Engine)
+        try {
+            AStarRouter router = AStarRouter.getInstance(getApplicationContext());
+            if (router != null && router.isLoaded()) {
+                AStarRouter.RouteResult astarRes = router.routeAStar(curLat, curLng, destLat, destLng);
+                if (astarRes != null && astarRes.success) {
+                    distKm = astarRes.distanceKm;
+                    durMin = astarRes.durationMin;
+                    durText = astarRes.durationText;
+                    routeType = "road";
+                    routeFound = true;
 
-        for (String baseUrl : candidateUrls) {
-            if (baseUrl == null || baseUrl.trim().isEmpty()) continue;
-            String endpoint = baseUrl.replaceAll("/+$", "") + "/calculate-distance";
-            try {
-                JSONObject jsonRequest = new JSONObject();
-                jsonRequest.put("current_latitude", curLat);
-                jsonRequest.put("current_longitude", curLng);
-                jsonRequest.put("destination_latitude", destLat);
-                jsonRequest.put("destination_longitude", destLng);
-                jsonRequest.put("alert_distance", alertDistanceKm);
-                jsonRequest.put("accumulated_travelled_km", accumulatedTravelledKm);
-                if (startLat != null) jsonRequest.put("start_latitude", startLat);
-                if (startLng != null) jsonRequest.put("start_longitude", startLng);
-                if (prevValidLat != null) jsonRequest.put("previous_latitude", prevValidLat);
-                if (prevValidLng != null) jsonRequest.put("previous_longitude", prevValidLng);
-                jsonRequest.put("accuracy", curAccuracy);
-
-                byte[] postBytes = jsonRequest.toString().getBytes(StandardCharsets.UTF_8);
-
-                URL url = new URL(endpoint);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                conn.setRequestProperty("Accept", "application/json");
-                conn.setConnectTimeout(2500);
-                conn.setReadTimeout(2500);
-                conn.setDoOutput(true);
-
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(postBytes);
-                    os.flush();
-                }
-
-                int code = conn.getResponseCode();
-                if (code == 200) {
-                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                        StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = reader.readLine()) != null) sb.append(line);
-                        JSONObject jsonResponse = new JSONObject(sb.toString());
-
-                        distKm = jsonResponse.getDouble("distance_km");
-                        alert = jsonResponse.getBoolean("alert");
-                        if (jsonResponse.has("duration_min") && !jsonResponse.isNull("duration_min")) {
-                            durMin = jsonResponse.getDouble("duration_min");
-                        }
-                        if (jsonResponse.has("duration_text") && !jsonResponse.isNull("duration_text")) {
-                            durText = jsonResponse.getString("duration_text");
-                        }
-                        if (jsonResponse.has("route_type") && !jsonResponse.isNull("route_type")) {
-                            routeType = jsonResponse.getString("route_type");
-                        }
-                        routeFound = true;
-
-                        // Save route geometry to persistent cache if returned by backend
-                        if (jsonResponse.has("route_geometry") && !jsonResponse.isNull("route_geometry")) {
-                            try {
-                                CachedRoute cr = parseCachedRouteJson(jsonResponse.toString());
-                                if (cr != null) {
-                                    cachedRoute = cr;
-                                    saveCachedRouteToFile(getApplicationContext(), jsonResponse.toString());
-                                    Log.i(TAG, "Saved backend route geometry to cache: points=" + cr.lats.length);
-                                }
-                            } catch (Exception ignored) {}
-                        }
-
-                        Log.i(TAG, String.format(Locale.US,
-                            "Backend Distance (Seq %d): %.2f km (%s) | Travelled: %.2f km | Duration: %s",
-                            currentSeq, distKm, routeType, accumulatedTravelledKm, durText));
-                        break;
+                    // Automatically cache A* route geometry for offline display and map-matching
+                    if (astarRes.coordinates != null && astarRes.coordinates.length > 1) {
+                        try {
+                            int nPts = astarRes.coordinates.length;
+                            double[] cLats = new double[nPts];
+                            double[] cLngs = new double[nPts];
+                            for (int i = 0; i < nPts; i++) {
+                                cLngs[i] = astarRes.coordinates[i][0];
+                                cLats[i] = astarRes.coordinates[i][1];
+                            }
+                            cachedRoute = new CachedRoute(
+                                destLat, destLng, destName, alertDistanceKm,
+                                distKm, cLats, cLngs, astarRes.cumulativeRemainingKm,
+                                System.currentTimeMillis()
+                            );
+                        } catch (Exception ignored) {}
                     }
+
+                    Log.i(TAG, String.format(Locale.US,
+                        "Native Offline A* Distance (Seq %d): %.2f km (road, %.1f ms, %d edges) | Travelled: %.2f km | Duration: %s",
+                        currentSeq, distKm, astarRes.calculationTimeMs, astarRes.edgeCount, accumulatedTravelledKm, durText));
                 }
-            } catch (Exception e) {
-                Log.d(TAG, "Backend attempt to " + endpoint + " failed: " + e.getMessage());
             }
+        } catch (Exception astarEx) {
+            Log.w(TAG, "Native Offline A* attempt notice: " + astarEx.getMessage());
         }
 
-        // Direct OSRM fallback if backend is unreachable
+        // 2. FastAPI Backend /calculate-distance fallback (if offline A* not ready or coordinates out of graph)
         if (!routeFound) {
-            String[] osrmMirrors = new String[] {
-                String.format(Locale.US, "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
-                    curLng, curLat, destLng, destLat),
-                String.format(Locale.US, "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
-                    curLng, curLat, destLng, destLat)
-            };
+            java.util.List<String> candidateUrls = new java.util.ArrayList<>();
+            if (backendUrl != null && !backendUrl.trim().isEmpty() && !backendUrl.contains("localhost") && !backendUrl.contains("127.0.0.1")) {
+                candidateUrls.add(backendUrl);
+            }
+            candidateUrls.add("http://10.0.2.2:8000");
+            candidateUrls.add("http://localhost:8000");
+            if (backendUrl != null && !candidateUrls.contains(backendUrl)) {
+                candidateUrls.add(backendUrl);
+            }
 
-            for (String osrmUrl : osrmMirrors) {
+            for (String baseUrl : candidateUrls) {
+                if (baseUrl == null || baseUrl.trim().isEmpty()) continue;
+                String endpoint = baseUrl.replaceAll("/+$", "") + "/calculate-distance";
                 try {
-                    URL url = new URL(osrmUrl);
+                    JSONObject jsonRequest = new JSONObject();
+                    jsonRequest.put("current_latitude", curLat);
+                    jsonRequest.put("current_longitude", curLng);
+                    jsonRequest.put("destination_latitude", destLat);
+                    jsonRequest.put("destination_longitude", destLng);
+                    jsonRequest.put("alert_distance", alertDistanceKm);
+                    jsonRequest.put("accumulated_travelled_km", accumulatedTravelledKm);
+                    if (startLat != null) jsonRequest.put("start_latitude", startLat);
+                    if (startLng != null) jsonRequest.put("start_longitude", startLng);
+                    if (prevValidLat != null) jsonRequest.put("previous_latitude", prevValidLat);
+                    if (prevValidLng != null) jsonRequest.put("previous_longitude", prevValidLng);
+                    jsonRequest.put("accuracy", curAccuracy);
+
+                    byte[] postBytes = jsonRequest.toString().getBytes(StandardCharsets.UTF_8);
+
+                    URL url = new URL(endpoint);
                     HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestMethod("GET");
-                    conn.setRequestProperty("User-Agent", "TravelDestinationAlarm/2.0 (Android Client; GPS Navigation)");
+                    conn.setRequestMethod("POST");
+                    conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                     conn.setRequestProperty("Accept", "application/json");
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(3000);
+                    conn.setConnectTimeout(2500);
+                    conn.setReadTimeout(2500);
+                    conn.setDoOutput(true);
+
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(postBytes);
+                        os.flush();
+                    }
 
                     int code = conn.getResponseCode();
                     if (code == 200) {
@@ -1348,56 +1337,45 @@ public class TripTrackingService extends Service {
                             StringBuilder sb = new StringBuilder();
                             String line;
                             while ((line = reader.readLine()) != null) sb.append(line);
-                            JSONObject data = new JSONObject(sb.toString());
-                            if ("Ok".equals(data.optString("code")) && data.has("routes") && data.getJSONArray("routes").length() > 0) {
-                                JSONObject primary = data.getJSONArray("routes").getJSONObject(0);
-                                double meters = primary.getDouble("distance");
-                                distKm = Math.round((meters / 1000.0) * 100.0) / 100.0;
-                                double sec = primary.optDouble("duration", 0.0);
-                                durMin = Math.round((sec / 60.0) * 10.0) / 10.0;
-                                int totalMins = (int) Math.round(durMin);
-                                durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
-                                routeType = "road";
-                                routeFound = true;
+                            JSONObject jsonResponse = new JSONObject(sb.toString());
 
-                                // Auto-cache route geometry from direct OSRM
+                            distKm = jsonResponse.getDouble("distance_km");
+                            alert = jsonResponse.getBoolean("alert");
+                            if (jsonResponse.has("duration_min") && !jsonResponse.isNull("duration_min")) {
+                                durMin = jsonResponse.getDouble("duration_min");
+                            }
+                            if (jsonResponse.has("duration_text") && !jsonResponse.isNull("duration_text")) {
+                                durText = jsonResponse.getString("duration_text");
+                            }
+                            if (jsonResponse.has("route_type") && !jsonResponse.isNull("route_type")) {
+                                routeType = jsonResponse.getString("route_type");
+                            }
+                            routeFound = true;
+
+                            if (jsonResponse.has("route_geometry") && !jsonResponse.isNull("route_geometry")) {
                                 try {
-                                    if (primary.has("geometry")) {
-                                        JSONObject geom = primary.getJSONObject("geometry");
-                                        org.json.JSONArray coords = geom.optJSONArray("coordinates");
-                                        if (coords != null && coords.length() > 1) {
-                                            JSONObject cacheObj = new JSONObject();
-                                            cacheObj.put("dest_lat", destLat);
-                                            cacheObj.put("dest_lng", destLng);
-                                            cacheObj.put("dest_name", destName);
-                                            cacheObj.put("alert_distance_km", alertDistanceKm);
-                                            cacheObj.put("total_distance_km", distKm);
-                                            cacheObj.put("coordinates", coords);
-                                            cacheObj.put("cached_timestamp", System.currentTimeMillis());
-                                            CachedRoute cr = parseCachedRouteJson(cacheObj.toString());
-                                            if (cr != null) {
-                                                cachedRoute = cr;
-                                                saveCachedRouteToFile(getApplicationContext(), cacheObj.toString());
-                                                Log.i(TAG, "Cached direct OSRM route geometry: points=" + cr.lats.length);
-                                            }
-                                        }
+                                    CachedRoute cr = parseCachedRouteJson(jsonResponse.toString());
+                                    if (cr != null) {
+                                        cachedRoute = cr;
+                                        saveCachedRouteToFile(getApplicationContext(), jsonResponse.toString());
+                                        Log.i(TAG, "Saved backend route geometry to cache: points=" + cr.lats.length);
                                     }
                                 } catch (Exception ignored) {}
-
-                                Log.i(TAG, String.format(Locale.US,
-                                    "Direct OSRM Distance (Seq %d): %.2f km (road) | Duration: %s",
-                                    currentSeq, distKm, durText));
-                                break;
                             }
+
+                            Log.i(TAG, String.format(Locale.US,
+                                "Backend Distance (Seq %d): %.2f km (%s) | Travelled: %.2f km | Duration: %s",
+                                currentSeq, distKm, routeType, accumulatedTravelledKm, durText));
+                            break;
                         }
                     }
-                } catch (Exception osrmEx) {
-                    Log.d(TAG, "Direct OSRM fallback error: " + osrmEx.getMessage());
+                } catch (Exception e) {
+                    Log.d(TAG, "Backend attempt to " + endpoint + " failed: " + e.getMessage());
                 }
             }
         }
 
-        // Reliable offline route matching using cached highway polyline
+        // 3. Reliable offline route matching using cached highway polyline
         if (!routeFound) {
             if (cachedRoute != null && (Math.abs(cachedRoute.destLat - destLat) < 0.015 && Math.abs(cachedRoute.destLng - destLng) < 0.015)) {
                 OfflineMatchResult match = cachedRoute.matchLocation(curLat, curLng);

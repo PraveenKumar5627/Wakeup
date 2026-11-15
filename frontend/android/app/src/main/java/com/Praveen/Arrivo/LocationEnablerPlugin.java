@@ -373,6 +373,110 @@ public class LocationEnablerPlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void getGraphStatus(PluginCall call) {
+        try {
+            GraphDownloadManager manager = GraphDownloadManager.getInstance(getContext());
+            JSObject ret = new JSObject();
+            ret.put("isReady", manager.isReady());
+            ret.put("isDownloading", manager.isDownloading());
+            ret.put("progress", manager.getProgressPercent());
+            ret.put("version", manager.getCurrentVersion());
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Could not get graph status: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void downloadGraph(PluginCall call) {
+        try {
+            String backendUrl = call.getString("backendUrl", "http://10.0.2.2:8000");
+            GraphDownloadManager manager = GraphDownloadManager.getInstance(getContext());
+            manager.startDownloadIfNeeded(backendUrl, new GraphDownloadManager.DownloadListener() {
+                @Override
+                public void onProgress(int progressPercent, long downloadedBytes, long totalBytes) {
+                    JSObject event = new JSObject();
+                    event.put("progress", progressPercent);
+                    event.put("downloadedBytes", downloadedBytes);
+                    event.put("totalBytes", totalBytes);
+                    notifyListeners("onGraphDownloadProgress", event);
+                }
+
+                @Override
+                public void onComplete(boolean success, String message) {
+                    JSObject event = new JSObject();
+                    event.put("success", success);
+                    event.put("message", message);
+                    event.put("isReady", manager.isReady());
+                    notifyListeners("onGraphDownloadComplete", event);
+                }
+            });
+
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            ret.put("isReady", manager.isReady());
+            ret.put("isDownloading", manager.isDownloading());
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Could not start graph download: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void calculateRouteOffline(PluginCall call) {
+        try {
+            Double sLat = call.getDouble("startLat");
+            Double sLng = call.getDouble("startLng");
+            Double dLat = call.getDouble("destLat");
+            Double dLng = call.getDouble("destLng");
+
+            if (sLat == null || sLng == null || dLat == null || dLng == null) {
+                call.reject("Missing required coordinates (startLat, startLng, destLat, destLng)");
+                return;
+            }
+
+            AStarRouter router = AStarRouter.getInstance(getContext());
+            if (router == null || !router.isLoaded()) {
+                call.reject("Offline A* Router is not ready. Graph not installed.");
+                return;
+            }
+
+            AStarRouter.RouteResult result = router.routeAStar(sLat, sLng, dLat, dLng);
+
+            JSObject ret = new JSObject();
+            ret.put("success", result.success);
+            ret.put("distance_km", result.distanceKm);
+            ret.put("road_distance_km", "road".equals(result.routeType) ? result.distanceKm : null);
+            ret.put("duration_min", result.durationMin);
+            ret.put("duration_text", result.durationText);
+            ret.put("route_type", result.routeType);
+            ret.put("edge_count", result.edgeCount);
+            ret.put("calculation_time_ms", result.calculationTimeMs);
+            ret.put("message", result.message);
+
+            // Convert coordinates to JSONArray
+            com.getcapacitor.JSArray coordsArr = new com.getcapacitor.JSArray();
+            for (double[] pt : result.coordinates) {
+                com.getcapacitor.JSArray ptArr = new com.getcapacitor.JSArray();
+                ptArr.put(pt[0]);
+                ptArr.put(pt[1]);
+                coordsArr.put(ptArr);
+            }
+            ret.put("coordinates", coordsArr);
+
+            com.getcapacitor.JSArray cumArr = new com.getcapacitor.JSArray();
+            for (double c : result.cumulativeRemainingKm) {
+                cumArr.put(c);
+            }
+            ret.put("cumulative_remaining_km", cumArr);
+
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Offline route calculation error: " + e.getMessage());
+        }
+    }
+
     private boolean checkIsLocationEnabled() {
         try {
             LocationManager lm = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);

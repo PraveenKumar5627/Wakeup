@@ -227,26 +227,17 @@ export async function cacheRouteBeforeTravel({
     console.warn('[cacheRouteBeforeTravel] Backend route caching attempt notice:', err?.message || err);
   }
 
-  // 2. Direct OSRM Full Route Geometry Fetch
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${Number(startLng).toFixed(6)},${Number(startLat).toFixed(6)};${Number(destLng).toFixed(6)},${Number(destLat).toFixed(6)}?overview=full&geometries=geojson`;
-    const res = await fetch(osrmUrl, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-        const primary = data.routes[0];
-        const distKm = Number((primary.distance / 1000.0).toFixed(2));
-        const durMin = Number((primary.duration / 60.0).toFixed(1));
-        const coords = primary.geometry?.coordinates || [];
-        const cumRem = computeCumulativeRemaining(coords);
-
+  // 2. Native Offline A* Full Route Geometry
+  const isNative = typeof window !== 'undefined' && window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform();
+  if (isNative && window.Capacitor.Plugins && window.Capacitor.Plugins.LocationEnabler && typeof window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline === 'function') {
+    try {
+      const res = await window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline({
+        startLat: Number(startLat),
+        startLng: Number(startLng),
+        destLat: Number(destLat),
+        destLng: Number(destLng),
+      });
+      if (res && res.success && res.coordinates && res.coordinates.length > 0) {
         const routeData = {
           success: true,
           destination_name: destName || 'Destination',
@@ -255,21 +246,20 @@ export async function cacheRouteBeforeTravel({
           start_latitude: Number(startLat),
           start_longitude: Number(startLng),
           alert_distance_km: Number(alertDistance) || 2.5,
-          total_distance_km: distKm,
-          total_duration_min: durMin,
-          total_duration_text: formatDuration(durMin),
-          route_type: 'road',
-          coordinates: coords,
-          cumulative_remaining_km: cumRem,
+          total_distance_km: res.distance_km,
+          total_duration_min: res.duration_min,
+          total_duration_text: res.duration_text,
+          route_type: res.route_type || 'road',
+          coordinates: res.coordinates,
+          cumulative_remaining_km: res.cumulative_remaining_km || computeCumulativeRemaining(res.coordinates),
           cached_at: Date.now(),
         };
-
         saveTripRouteToCache(destLat, destLng, routeData);
         return routeData;
       }
+    } catch (err) {
+      console.warn('[cacheRouteBeforeTravel] Native A* offline route caching notice:', err?.message || err);
     }
-  } catch (err) {
-    console.warn('[cacheRouteBeforeTravel] Direct OSRM route caching notice:', err?.message || err);
   }
 
   return null;
@@ -329,8 +319,8 @@ export function haversineDistanceKm(lat1, lon1, lat2, lon2) {
 }
 
 /**
- * Fetch actual driving/road distance directly from OpenStreetMap OSRM routing engine.
- * Matches Google Maps driving navigation distance.
+ * Fetch actual driving/road distance using custom offline A* road graph engine or local backend.
+ * Zero external routing dependencies.
  */
 export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
   if (
@@ -361,61 +351,107 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
     return cached.data;
   }
 
-  const routingUrls = [
-    `https://router.project-osrm.org/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=full&geometries=geojson`,
-    `https://routing.openstreetmap.de/routed-car/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=full&geometries=geojson`,
-  ];
-
-  for (const url of routingUrls) {
+  // 1. Native Offline A* Engine via LocationEnabler plugin
+  const isNative = typeof window !== 'undefined' && window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform();
+  if (isNative && window.Capacitor.Plugins && window.Capacitor.Plugins.LocationEnabler && typeof window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline === 'function') {
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
-
-      const res = await fetch(url, {
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
+      const res = await window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline({
+        startLat: nLat1,
+        startLng: nLon1,
+        destLat: nLat2,
+        destLng: nLon2,
       });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-          const primary = data.routes[0];
-          const distanceMeters = Number(primary.distance);
-          if (Number.isFinite(distanceMeters) && distanceMeters >= 0) {
-            const distKm = Math.max(0, Number((distanceMeters / 1000.0).toFixed(2)));
-            const durSec = Number(primary.duration || 0);
-            const durMin = Math.max(0, Number((durSec / 60.0).toFixed(1)));
-            const durText = formatDuration(durMin);
-            const coords = primary.geometry?.coordinates || [];
-
-            // If full geometry is present, cache it locally for offline navigation
-            if (coords.length > 1) {
-              saveTripRouteToCache(nLat2, nLon2, {
-                destination_latitude: nLat2,
-                destination_longitude: nLon2,
-                total_distance_km: distKm,
-                total_duration_min: durMin,
-                total_duration_text: durText,
-                coordinates: coords,
-                cumulative_remaining_km: computeCumulativeRemaining(coords),
-              });
-            }
-
-            const result = {
-              distanceKm: distKm,
-              durationMin: durMin,
-              durationText: durText,
-              routeType: 'road',
-              coordinates: coords,
-            };
-            roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
-            return result;
-          }
+      if (res && res.success) {
+        const coords = res.coordinates || [];
+        if (coords.length > 1) {
+          saveTripRouteToCache(nLat2, nLon2, {
+            destination_latitude: nLat2,
+            destination_longitude: nLon2,
+            total_distance_km: res.distance_km,
+            total_duration_min: res.duration_min,
+            total_duration_text: res.duration_text,
+            coordinates: coords,
+            cumulative_remaining_km: res.cumulative_remaining_km || computeCumulativeRemaining(coords),
+          });
         }
+        const result = {
+          distanceKm: res.distance_km,
+          durationMin: res.duration_min,
+          durationText: res.duration_text,
+          routeType: res.route_type || 'road',
+          coordinates: coords,
+        };
+        roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
+        return result;
       }
-    } catch (err) {
-      console.warn('OSRM routing fetch attempt notice:', err?.message || err);
+    } catch (pluginErr) {
+      console.warn('[fetchRoadDistance] Native offline A* notice:', pluginErr?.message || pluginErr);
+    }
+  }
+
+  // 2. Local Backend /calculate-distance (runs backend offline A* engine)
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2500);
+    const resp = await fetch(`${BACKEND_URL}/calculate-distance`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        current_latitude: nLat1,
+        current_longitude: nLon1,
+        destination_latitude: nLat2,
+        destination_longitude: nLon2,
+        alert_distance: 2.5,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && Number.isFinite(data.distance_km)) {
+        const coords = data.route_geometry || [];
+        if (coords.length > 1) {
+          saveTripRouteToCache(nLat2, nLon2, {
+            destination_latitude: nLat2,
+            destination_longitude: nLon2,
+            total_distance_km: data.distance_km,
+            total_duration_min: data.duration_min || 0,
+            total_duration_text: data.duration_text || '',
+            coordinates: coords,
+            cumulative_remaining_km: computeCumulativeRemaining(coords),
+          });
+        }
+        const result = {
+          distanceKm: data.distance_km,
+          durationMin: data.duration_min || 0,
+          durationText: data.duration_text || '',
+          routeType: data.route_type || 'road',
+          coordinates: coords,
+        };
+        roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
+        return result;
+      }
+    }
+  } catch (backendErr) {
+    console.warn('[fetchRoadDistance] Backend routing notice:', backendErr?.message || backendErr);
+  }
+
+  // 3. Fallback: match against cached trip route if already present
+  const cachedRoute = getCachedTripRoute(nLat2, nLon2);
+  if (cachedRoute && cachedRoute.coordinates && cachedRoute.coordinates.length >= 2) {
+    const match = matchOfflineRoute(nLat1, nLon1, cachedRoute);
+    if (match && !match.isOffRoute) {
+      const distKm = Math.max(0.0, match.remainingRoadKm);
+      const durMin = Math.round(Math.max(1.0, (distKm / 45.0) * 60.0) * 10.0) / 10.0;
+      const result = {
+        distanceKm: distKm,
+        durationMin: durMin,
+        durationText: formatDuration(durMin),
+        routeType: 'cached_road',
+        coordinates: cachedRoute.coordinates,
+      };
+      return result;
     }
   }
 

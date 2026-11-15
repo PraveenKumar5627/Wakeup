@@ -14,7 +14,7 @@ export async function checkBackendHealth() {
   }
 }
 
-// Send location data to the backend or fallback to OSRM road distance
+// Send location data to the backend or native A* routing
 export async function calculateDistance({
   currentLat,
   currentLng,
@@ -39,31 +39,29 @@ export async function calculateDistance({
   const c = 2 * Math.atan2(Math.sqrt(Math.min(1.0, Math.max(0.0, a))), Math.sqrt(1 - Math.min(1.0, Math.max(0.0, a))));
   const straightKm = Number((R * c).toFixed(2));
 
-  // 1. OSRM Direct driving route (~150ms)
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2500);
-    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${currentLongitude.toFixed(6)},${currentLatitude.toFixed(6)};${destinationLongitude.toFixed(6)},${destinationLatitude.toFixed(6)}?overview=false`;
-    const res = await fetch(osrmUrl, { signal: controller.signal });
-    clearTimeout(timeoutId);
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-        const roadDistKm = Number((data.routes[0].distance / 1000.0).toFixed(2));
-        const durMin = Number((data.routes[0].duration / 60.0).toFixed(1));
+  // 1. Native Offline A* if on Capacitor
+  if (typeof window !== 'undefined' && window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) {
+    try {
+      const res = await window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline({
+        startLat: currentLatitude,
+        startLng: currentLongitude,
+        destLat: destinationLatitude,
+        destLng: destinationLongitude,
+      });
+      if (res && res.success) {
+        const roadDistKm = Number(res.distance_km);
         const isAlert = roadDistKm <= alertDistKm;
         return {
           distance_km: roadDistKm,
           alert: isAlert,
           message: isAlert ? "WAKE UP! You are near your stop!" : `On the way: ${roadDistKm} km`,
           route_type: "road",
-          duration_min: durMin,
+          duration_min: res.duration_min,
           straight_line_km: straightKm,
         };
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   // 2. Fast Backend fallback with 1.2s timeout
   try {
