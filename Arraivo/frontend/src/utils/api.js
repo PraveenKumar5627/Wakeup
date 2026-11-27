@@ -318,9 +318,112 @@ export function haversineDistanceKm(lat1, lon1, lat2, lon2) {
   return Number.isFinite(dist) && !Number.isNaN(dist) ? Math.max(0, dist) : 0.0;
 }
 
+async function tryNativeOfflineAStar(nLat1, nLon1, nLat2, nLon2) {
+  const isNative =
+    typeof window !== 'undefined' &&
+    window.Capacitor &&
+    typeof window.Capacitor.isNativePlatform === 'function' &&
+    window.Capacitor.isNativePlatform();
+  if (
+    !isNative ||
+    !window.Capacitor.Plugins ||
+    !window.Capacitor.Plugins.LocationEnabler ||
+    typeof window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline !== 'function'
+  ) {
+    return null;
+  }
+  try {
+    const res = await window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline({
+      startLat: nLat1,
+      startLng: nLon1,
+      destLat: nLat2,
+      destLng: nLon2,
+    });
+    if (
+      res &&
+      res.success &&
+      res.distance_km != null &&
+      Number.isFinite(Number(res.distance_km)) &&
+      res.route_type !== 'unavailable'
+    ) {
+      const distKm = Math.max(0, Number(res.distance_km));
+      const coords = Array.isArray(res.coordinates) ? res.coordinates : [];
+      if (coords.length > 1) {
+        saveTripRouteToCache(nLat2, nLon2, {
+          destination_latitude: nLat2,
+          destination_longitude: nLon2,
+          total_distance_km: distKm,
+          total_duration_min: res.duration_min || 0,
+          total_duration_text: res.duration_text || '',
+          coordinates: coords,
+          cumulative_remaining_km: res.cumulative_remaining_km || computeCumulativeRemaining(coords),
+        });
+      }
+      return {
+        distanceKm: distKm,
+        durationMin: res.duration_min != null ? Number(res.duration_min) : 0,
+        durationText: res.duration_text || '',
+        routeType: 'road',
+        routeSource: res.route_source || 'offline_astar',
+        coordinates: coords,
+      };
+    }
+  } catch (pluginErr) {
+    console.warn('[Routing] Native offline A* notice:', pluginErr?.message || pluginErr);
+  }
+  return null;
+}
+
+async function tryLiveOsrmDirect(nLat1, nLon1, nLat2, nLon2) {
+  const urls = [
+    `https://router.project-osrm.org/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=full&geometries=geojson`,
+    `https://routing.openstreetmap.de/routed-car/route/v1/driving/${nLon1.toFixed(6)},${nLat1.toFixed(6)};${nLon2.toFixed(6)},${nLat2.toFixed(6)}?overview=full&geometries=geojson`,
+  ];
+  for (const url of urls) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const resp = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const primary = data && data.code === 'Ok' && Array.isArray(data.routes) && data.routes[0];
+      if (!primary || !Number.isFinite(Number(primary.distance))) continue;
+      const distKm = Math.max(0, Math.round((Number(primary.distance) / 1000.0) * 100) / 100);
+      const durMin = Math.round(Math.max(0, Number(primary.duration || 0) / 60.0) * 10) / 10;
+      const durText = formatDuration(durMin);
+      const coords = Array.isArray(primary.geometry?.coordinates) ? primary.geometry.coordinates : [];
+      if (coords.length > 1) {
+        saveTripRouteToCache(nLat2, nLon2, {
+          destination_latitude: nLat2,
+          destination_longitude: nLon2,
+          total_distance_km: distKm,
+          total_duration_min: durMin,
+          total_duration_text: durText,
+          coordinates: coords,
+          cumulative_remaining_km: computeCumulativeRemaining(coords),
+        });
+      }
+      return {
+        distanceKm: distKm,
+        durationMin: durMin,
+        durationText: durText,
+        routeType: 'road',
+        routeSource: 'online_osrm',
+        coordinates: coords,
+      };
+    } catch (_) {
+      // Offline or blocked mirror; try next
+    }
+  }
+  return null;
+}
+
 /**
- * Fetch actual driving/road distance using custom offline A* road graph engine or local backend.
- * Zero external routing dependencies.
+ * Fetch actual driving/road distance enforcing strict priority:
+ * 1. offline_astar (native OSM graph)
+ * 2. online_osrm (backend or direct OSRM)
+ * 3. cached_road
  */
 export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
   if (
@@ -342,6 +445,7 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
       durationMin: 0.0,
       durationText: '0 min',
       routeType: 'road',
+      routeSource: 'offline_astar',
     };
   }
 
@@ -352,44 +456,13 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
   }
 
   // 1. Native Offline A* Engine via LocationEnabler plugin
-  const isNative = typeof window !== 'undefined' && window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform();
-  if (isNative && window.Capacitor.Plugins && window.Capacitor.Plugins.LocationEnabler && typeof window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline === 'function') {
-    try {
-      const res = await window.Capacitor.Plugins.LocationEnabler.calculateRouteOffline({
-        startLat: nLat1,
-        startLng: nLon1,
-        destLat: nLat2,
-        destLng: nLon2,
-      });
-      if (res && res.success) {
-        const coords = res.coordinates || [];
-        if (coords.length > 1) {
-          saveTripRouteToCache(nLat2, nLon2, {
-            destination_latitude: nLat2,
-            destination_longitude: nLon2,
-            total_distance_km: res.distance_km,
-            total_duration_min: res.duration_min,
-            total_duration_text: res.duration_text,
-            coordinates: coords,
-            cumulative_remaining_km: res.cumulative_remaining_km || computeCumulativeRemaining(coords),
-          });
-        }
-        const result = {
-          distanceKm: res.distance_km,
-          durationMin: res.duration_min,
-          durationText: res.duration_text,
-          routeType: res.route_type || 'road',
-          coordinates: coords,
-        };
-        roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
-        return result;
-      }
-    } catch (pluginErr) {
-      console.warn('[fetchRoadDistance] Native offline A* notice:', pluginErr?.message || pluginErr);
-    }
+  const nativeRes = await tryNativeOfflineAStar(nLat1, nLon1, nLat2, nLon2);
+  if (nativeRes) {
+    roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: nativeRes });
+    return nativeRes;
   }
 
-  // 2. Local Backend /calculate-distance (runs backend offline A* engine)
+  // 2a. Local Backend /calculate-distance
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 2500);
@@ -409,13 +482,19 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
 
     if (resp.ok) {
       const data = await resp.json();
-      if (data && Number.isFinite(data.distance_km)) {
+      if (
+        data &&
+        data.distance_km != null &&
+        Number.isFinite(Number(data.distance_km)) &&
+        data.route_type !== 'unavailable' &&
+        data.is_valid !== false
+      ) {
         const coords = data.route_geometry || [];
         if (coords.length > 1) {
           saveTripRouteToCache(nLat2, nLon2, {
             destination_latitude: nLat2,
             destination_longitude: nLon2,
-            total_distance_km: data.distance_km,
+            total_distance_km: Number(data.distance_km),
             total_duration_min: data.duration_min || 0,
             total_duration_text: data.duration_text || '',
             coordinates: coords,
@@ -423,10 +502,11 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
           });
         }
         const result = {
-          distanceKm: data.distance_km,
+          distanceKm: Number(data.distance_km),
           durationMin: data.duration_min || 0,
           durationText: data.duration_text || '',
           routeType: data.route_type || 'road',
+          routeSource: data.calculation_source || 'offline_astar',
           coordinates: coords,
         };
         roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: result });
@@ -435,6 +515,13 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
     }
   } catch (backendErr) {
     console.warn('[fetchRoadDistance] Backend routing notice:', backendErr?.message || backendErr);
+  }
+
+  // 2b. Live OSRM direct routing fallback
+  const osrmRes = await tryLiveOsrmDirect(nLat1, nLon1, nLat2, nLon2);
+  if (osrmRes) {
+    roadRouteCache.set(cacheKey, { timestamp: Date.now(), data: osrmRes });
+    return osrmRes;
   }
 
   // 3. Fallback: match against cached trip route if already present
@@ -449,6 +536,7 @@ export async function fetchOsrmRoadDistance(lat1, lon1, lat2, lon2) {
         durationMin: durMin,
         durationText: formatDuration(durMin),
         routeType: 'cached_road',
+        routeSource: 'cached_road',
         coordinates: cachedRoute.coordinates,
       };
       return result;
@@ -532,7 +620,39 @@ export async function calculateDistance({
     );
   }
 
-  // 2. Try Backend API first if reachable (handles OSRM road routing + travelled distance in one trip)
+  // 1. Priority 1: Native Offline A* Engine over local India OSM road graph packs
+  const offlineRes = await tryNativeOfflineAStar(
+    currentLatitude,
+    currentLongitude,
+    destinationLatitude,
+    destinationLongitude
+  );
+  if (offlineRes && Number.isFinite(offlineRes.distanceKm)) {
+    const distKm = Math.max(0, offlineRes.distanceKm);
+    const isAlert = distKm <= alertDistKm;
+    const durText = offlineRes.durationText ? ` (~${offlineRes.durationText})` : '';
+    const message = isAlert
+      ? `WAKE UP! Your destination is approximately ${distKm} km away${durText} (alert threshold: ${alertDistKm} km). Get ready to get down!`
+      : `On the way. You are ${distKm} km (road driving distance)${durText} from destination. Alarm will trigger at ${alertDistKm} km.`;
+
+    return {
+      distance_km: distKm,
+      road_distance_km: distKm,
+      alert: isAlert,
+      message,
+      route_type: 'road',
+      route_source: 'offline_astar',
+      duration_min: offlineRes.durationMin,
+      duration_text: offlineRes.durationText,
+      straight_line_km: straightKm,
+      travelled_distance_km: Math.max(0, localTravelledKm),
+      initial_distance_km: distKm,
+      is_valid: true,
+      calculation_source: 'offline_astar',
+    };
+  }
+
+  // 2a. Priority 2: Backend API (server offline A* + live OSRM fallback + enriched travelled metrics)
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 2800);
@@ -562,9 +682,14 @@ export async function calculateDistance({
 
     if (response.ok) {
       const backendResult = await response.json();
-      if (backendResult && Number.isFinite(backendResult.distance_km)) {
-        const isRoad = (backendResult.route_type || 'road') === 'road';
-        // Auto-cache route geometry if returned from backend
+      const isVerified =
+        backendResult &&
+        backendResult.distance_km != null &&
+        Number.isFinite(Number(backendResult.distance_km)) &&
+        backendResult.route_type !== 'unavailable' &&
+        backendResult.is_valid !== false;
+      if (isVerified) {
+        const isRoad = ['road', 'cached_road', 'offline_astar'].includes(backendResult.route_type || 'road');
         if (backendResult.route_geometry && backendResult.route_geometry.length > 1) {
           saveTripRouteToCache(destinationLatitude, destinationLongitude, {
             ...backendResult,
@@ -576,36 +701,42 @@ export async function calculateDistance({
         }
         return {
           distance_km: Math.max(0, Number(backendResult.distance_km)),
-          road_distance_km: backendResult.road_distance_km != null ? Number(backendResult.road_distance_km) : (isRoad ? Number(backendResult.distance_km) : null),
+          road_distance_km:
+            backendResult.road_distance_km != null
+              ? Number(backendResult.road_distance_km)
+              : (isRoad ? Number(backendResult.distance_km) : null),
           alert: Boolean(backendResult.alert),
           message: backendResult.message || '',
           route_type: backendResult.route_type || 'road',
+          route_source: backendResult.calculation_source || (isRoad ? 'offline_astar' : 'unavailable'),
           duration_min: backendResult.duration_min != null ? Math.max(0, Number(backendResult.duration_min)) : null,
           duration_text: backendResult.duration_text || '',
           straight_line_km: Math.max(0, Number(backendResult.straight_line_km ?? straightKm)),
           travelled_distance_km: Math.max(0, Number(backendResult.travelled_distance_km ?? localTravelledKm)),
-          initial_distance_km: backendResult.initial_distance_km != null ? Math.max(0, Number(backendResult.initial_distance_km)) : straightKm,
+          initial_distance_km:
+            backendResult.initial_distance_km != null
+              ? Math.max(0, Number(backendResult.initial_distance_km))
+              : Number(backendResult.distance_km),
           is_valid: Boolean(backendResult.is_valid ?? isRoad),
-          calculation_source: backendResult.calculation_source || (isRoad ? 'osrm' : 'haversine_fallback'),
+          calculation_source: backendResult.calculation_source || (isRoad ? 'offline_astar' : 'unavailable'),
         };
       }
     }
   } catch (err) {
-    // Backend offline or slow network: continue to client fallback
+    // Backend offline or slow network: continue to direct live OSRM fallback
   }
 
-  // 3. Client OSRM road driving fallback
-  const roadData = await fetchOsrmRoadDistance(
+  // 2b. Live OSRM routing fallback when offline graph cannot route & internet is available
+  const osrmRes = await tryLiveOsrmDirect(
     currentLatitude,
     currentLongitude,
     destinationLatitude,
     destinationLongitude
   );
-
-  if (roadData) {
-    const distKm = Math.max(0, roadData.distanceKm);
+  if (osrmRes && Number.isFinite(osrmRes.distanceKm)) {
+    const distKm = Math.max(0, osrmRes.distanceKm);
     const isAlert = distKm <= alertDistKm;
-    const durText = roadData.durationText ? ` (~${roadData.durationText})` : '';
+    const durText = osrmRes.durationText ? ` (~${osrmRes.durationText})` : '';
     const message = isAlert
       ? `WAKE UP! Your destination is approximately ${distKm} km away${durText} (alert threshold: ${alertDistKm} km). Get ready to get down!`
       : `On the way. You are ${distKm} km (road driving distance)${durText} from destination. Alarm will trigger at ${alertDistKm} km.`;
@@ -616,13 +747,14 @@ export async function calculateDistance({
       alert: isAlert,
       message,
       route_type: 'road',
-      duration_min: roadData.durationMin,
-      duration_text: roadData.durationText,
+      route_source: 'online_osrm',
+      duration_min: osrmRes.durationMin,
+      duration_text: osrmRes.durationText,
       straight_line_km: straightKm,
       travelled_distance_km: Math.max(0, localTravelledKm),
       initial_distance_km: distKm,
       is_valid: true,
-      calculation_source: 'client_osrm',
+      calculation_source: 'online_osrm',
     };
   }
 
@@ -660,22 +792,23 @@ export async function calculateDistance({
     }
   }
 
-  // 5. Straight-line Haversine fallback (when routing services are unreachable AND no cached route exists)
-  // STRICT RULE: Straight-line fallback distance must NEVER trigger an alarm!
-  const estimatedMin = Math.round(straightKm * 2.0);
+  // 5. Unavailable — road distance strictly cannot be determined without a verified route.
+  // STRICT RULE: NEVER misreport straight-line Haversine distance as road distance.
+  //              NEVER trigger an alarm when distance is unavailable.
+  //              Straight-line is preserved in straight_line_km for reference only.
   return {
-    distance_km: straightKm,
+    distance_km: null,
     road_distance_km: null,
     alert: false,
-    message: `On the way. You are ${straightKm} km (direct straight-line distance; road routing unavailable) from destination. Alarm will trigger at ${alertDistKm} km.`,
-    route_type: 'straight_line',
-    duration_min: estimatedMin,
-    duration_text: `${estimatedMin} min`,
+    message: `Road distance unavailable. Routing services unreachable and no cached route exists. Straight-line reference: ${straightKm} km.`,
+    route_type: 'unavailable',
+    duration_min: null,
+    duration_text: null,
     straight_line_km: straightKm,
     travelled_distance_km: Math.max(0, localTravelledKm),
-    initial_distance_km: straightKm,
+    initial_distance_km: null,
     is_valid: false,
-    calculation_source: 'haversine_fallback',
+    calculation_source: 'unavailable',
   };
 }
 

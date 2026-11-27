@@ -1,0 +1,15 @@
+*[33m-[m[33m.[m   [33m34644b8[m[33m ([m[1;35mrefs/stash[m[33m)[m On main: Backup Arraivo backend files
+[31m|[m[32m\[m [33m\[m  
+[31m|[m [32m|[m * [33m38f2f98[m untracked files on main: 7679122 New commits
+[31m|[m * [33mae34fc7[m index on main: 7679122 New commits
+[31m|[m[31m/[m  
+* [33m7679122[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m New commits
+[33m|[m * [33m9af570e[m[33m ([m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m Newly Arraivo Started
+[33m|[m[33m/[m  
+* [33m8d9219b[m Integrate offline A star road routing
+* [33mee4592e[m Third Commit in A*
+* [33mf0238c0[m Second A*Algorithm
+* [33m81941c9[m First A*algorithm commit
+* [33m9c01d57[m Offline Alram Triggered
+* [33m6264adc[m Notification Corrected
+* [33m6f43d31[m Road Distance Added

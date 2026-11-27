@@ -118,9 +118,9 @@ export default function App() {
   const [remainingDistanceKm, setRemainingDistanceKm] = useState(null);
   const [travelledDistanceKm, setTravelledDistanceKm] = useState(0.0);
   const [routeDetails, setRouteDetails] = useState({
-    routeType: 'road',
-    durationText: '~ 20 min',
-    durationMin: 20,
+    routeType: 'pending',
+    durationText: 'Calculating...',
+    durationMin: null,
     straightLineKm: null,
   });
 
@@ -340,6 +340,17 @@ export default function App() {
                   alarmAudio.startAlarm();
                   setCurrentScreen('alarm');
                 }
+              } else if (update && (update.routeType === 'unavailable' || (update.remainingDistanceKm != null && update.remainingDistanceKm < 0))) {
+                setRemainingDistanceKm(null);
+                if (update.travelledDistanceKm != null) {
+                  setTravelledDistanceKm(update.travelledDistanceKm);
+                }
+                setRouteDetails((prev) => ({
+                  ...(prev || {}),
+                  routeType: 'unavailable',
+                  durationText: 'Unavailable',
+                  durationMin: null,
+                }));
               }
             },
             (msg) => setGpsError(msg),
@@ -433,6 +444,17 @@ export default function App() {
                 alarmAudio.startAlarm();
                 setCurrentScreen('alarm');
               }
+            } else if (status.routeType === 'unavailable' || (status.remainingDistanceKm != null && status.remainingDistanceKm < 0)) {
+              setRemainingDistanceKm(null);
+              if (status.travelledDistanceKm != null) {
+                setTravelledDistanceKm(status.travelledDistanceKm);
+              }
+              setRouteDetails((prev) => ({
+                ...(prev || {}),
+                routeType: 'unavailable',
+                durationText: 'Unavailable',
+                durationMin: null,
+              }));
             }
           }
         } catch (_) {}
@@ -495,7 +517,6 @@ export default function App() {
             ? haversineDistanceKm(tripStartCoordsRef.current.lat, tripStartCoordsRef.current.lng, curLat, curLng)
             : 0.0);
 
-        setRemainingDistanceKm((prev) => (prev === null ? straightDist : prev));
         setTravelledDistanceKm((prev) => (prev === 0 ? localTravelled : prev));
 
         // 2. Road Routing / Backend calculation
@@ -517,24 +538,33 @@ export default function App() {
           return;
         }
 
-        const dist = Math.max(0, Number(result.distance_km));
+        const isRoadVerified = (result.route_type === 'road' || result.route_type === 'cached_road')
+          && result.is_valid !== false
+          && result.distance_km != null
+          && Number.isFinite(Number(result.distance_km));
+        const dist = isRoadVerified ? Math.max(0, Number(result.distance_km)) : null;
         const travelled = Math.max(0, Number(result.travelled_distance_km ?? localTravelled));
 
         setRemainingDistanceKm(dist);
         setTravelledDistanceKm(travelled);
 
-        // Keep initial journey distance accurate (never smaller than distance to destination at start)
-        setInitialDistanceKm((prevInit) => {
-          if (!prevInit || prevInit < dist) {
-            return dist;
-          }
-          return prevInit;
-        });
+        // Keep initial journey distance accurate (never inject unverified Haversine as road distance)
+        if (dist != null) {
+          setInitialDistanceKm((prevInit) => {
+            if (!prevInit || prevInit < dist) {
+              return dist;
+            }
+            return prevInit;
+          });
+        }
 
         setRouteDetails({
-          routeType: result.route_type || 'road',
-          durationText: result.duration_text || (result.duration_min ? `${Math.round(result.duration_min)} min` : ''),
-          durationMin: result.duration_min || Math.round(dist * 2.2),
+          routeType: result.route_type || (dist != null ? 'road' : 'unavailable'),
+          routeSource: result.route_source || result.calculation_source || 'unavailable',
+          durationText: dist != null
+            ? (result.duration_text || (result.duration_min ? `${Math.round(result.duration_min)} min` : ''))
+            : 'Unavailable',
+          durationMin: dist != null ? (result.duration_min || Math.round(dist * 2.2)) : null,
           straightLineKm: result.straight_line_km || straightDist,
         });
 
@@ -542,15 +572,16 @@ export default function App() {
         if (updateTrackingNotification) {
           updateTrackingNotification(
             `Arrivo: ${dest.name || 'Trip Active'}`,
-            `${dist < 10 ? dist.toFixed(1) : Math.round(dist)} km remaining • Alarm at ${thresh} km`
+            dist != null
+              ? `${dist < 10 ? dist.toFixed(1) : Math.round(dist)} km remaining • Alarm at ${thresh} km`
+              : `Searching verified road route • Alarm at ${thresh} km`
           );
         }
 
         // 3. Threshold Crossing Detection:
         // STRICT REQUIREMENT: Only verified road route distance can satisfy the alarm threshold.
-        // Unverified straight-line fallback distance must NEVER trigger an alarm!
-        const isRoadVerified = (result.route_type === 'road' || result.route_type === 'cached_road') && Number.isFinite(dist) && dist > 0;
-        const isWithinThreshold = isRoadVerified && dist <= thresh;
+        // Unavailable / unverified distances must NEVER trigger an alarm!
+        const isWithinThreshold = isRoadVerified && dist != null && dist <= thresh;
         const isSnoozed = isCurrentlySnoozed();
 
         if (isWithinThreshold && !isSnoozed && !alarmFiredRef.current) {
@@ -634,8 +665,14 @@ export default function App() {
     if (loc?.lat && loc?.lng) {
       tripStartCoordsRef.current = { lat: loc.lat, lng: loc.lng };
       const instantKm = haversineDistanceKm(loc.lat, loc.lng, dest.lat, dest.lng);
-      setRemainingDistanceKm(instantKm);
-      setInitialDistanceKm(instantKm);
+      setRemainingDistanceKm(null);
+      setInitialDistanceKm(null);
+      setRouteDetails({
+        routeType: 'pending',
+        durationText: 'Calculating...',
+        durationMin: null,
+        straightLineKm: instantKm,
+      });
       setTravelledDistanceKm(0.0);
       evaluateDistance(loc.lat, loc.lng, dest, distKm).catch(() => {});
 
@@ -705,6 +742,17 @@ export default function App() {
             alarmAudio.startAlarm();
             setCurrentScreen('alarm');
           }
+        } else if (update && (update.routeType === 'unavailable' || (update.remainingDistanceKm != null && update.remainingDistanceKm < 0))) {
+          setRemainingDistanceKm(null);
+          if (update.travelledDistanceKm != null) {
+            setTravelledDistanceKm(update.travelledDistanceKm);
+          }
+          setRouteDetails((prev) => ({
+            ...(prev || {}),
+            routeType: 'unavailable',
+            durationText: 'Unavailable',
+            durationMin: null,
+          }));
         } else if (update?.lat && update?.lng) {
           evaluateDistance(update.lat, update.lng, dest, distKm);
         }

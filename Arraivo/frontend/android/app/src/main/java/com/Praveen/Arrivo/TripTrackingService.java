@@ -31,6 +31,7 @@ import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -466,15 +467,18 @@ public class TripTrackingService extends Service {
     private volatile double initialTotalRoadKm = 0.0;
     private volatile double currentDurationMin = 0.0;
     private volatile String currentDurationText = "";
-    private volatile String currentRouteType = "pending";
+    private volatile String currentRouteType = "unavailable";
+    private volatile String currentRouteSource = "unavailable";
 
-    // Network Routing Throttling State
+    // Network Routing Throttling State & Integrated Route Manager
+    private final TripRouteManager routeManager = new TripRouteManager();
     private volatile long lastNetworkQueryTime = 0L;
     private volatile double lastNetworkQueryTravelledKm = 0.0;
     private volatile double lastNetworkQueryRoadKm = -1.0;
     private volatile double lastNetworkQueryLat = 0.0;
     private volatile double lastNetworkQueryLng = 0.0;
     private volatile boolean isQueryingBackend = false;
+    private volatile boolean explicitStopInProgress = false;
     private final java.util.concurrent.atomic.AtomicLong routeQuerySeq = new java.util.concurrent.atomic.AtomicLong(0);
     private volatile long lastAppliedRouteSeq = 0L;
 
@@ -489,6 +493,7 @@ public class TripTrackingService extends Service {
     private volatile double curLongitude = 0.0;
     private volatile float curAccuracy = 0.0f;
     private volatile float curSpeed = 0.0f;
+    private volatile float curBearingDeg = Float.NaN;
 
     private final BroadcastReceiver snoozeBroadcastReceiver = new BroadcastReceiver() {
         @Override
@@ -610,8 +615,10 @@ public class TripTrackingService extends Service {
             boolean restored = restoreTripStateFromPreferences();
             if (restored) {
                 Log.i(TAG, "Restored active trip successfully. Resuming continuous GPS tracking.");
-                enterForeground("Arraivo: " + (destName != null ? destName : "Trip Active"),
-                    String.format(Locale.US, "%.1f km remaining • Running in background", Math.max(0.0, currentRemainingRoadKm)));
+                String restoreMsg = currentRemainingRoadKm >= 0.0
+                    ? String.format(Locale.US, "%.1f km remaining • Running in background", currentRemainingRoadKm)
+                    : "Running in background • Calculating road distance...";
+                enterForeground("Arraivo: " + (destName != null ? destName : "Trip Active"), restoreMsg);
                 acquireWakeLock();
                 startNativeLocationUpdates();
                 if (hasAlarmTriggered && !isSnoozed && !isAlarmSilenced) {
@@ -633,6 +640,7 @@ public class TripTrackingService extends Service {
         }
 
         // 6. Standard ACTION_START or trip parameter configuration
+        explicitStopInProgress = false;
         String title = intent.getStringExtra(EXTRA_TITLE);
         String text = intent.getStringExtra(EXTRA_TEXT);
         if (title == null || title.trim().isEmpty()) title = DEFAULT_TITLE;
@@ -707,12 +715,47 @@ public class TripTrackingService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        Log.i(TAG, "onTaskRemoved: Arraivo application removed from Recent Apps (swipe-away). Terminating all background activity, alarm, and GPS tracking.");
-        stopForegroundService();
+        if (isRunning && (Math.abs(destLat) > 0.0001 || Math.abs(destLng) > 0.0001)) {
+            // Active trip: persist state and schedule watchdog restart so alarm delivery survives task removal
+            Log.i(TAG, "onTaskRemoved: Active trip detected. Persisting state and scheduling watchdog restart.");
+            saveTripStateToPreferences();
+            scheduleWatchdogRestart();
+        } else {
+            Log.i(TAG, "onTaskRemoved: No active trip. Terminating all background activity.");
+            stopForegroundService();
+        }
     }
 
     private void scheduleWatchdogRestart() {
-        // No-op: Background activity is completely stopped when app is removed from Recent Apps
+        try {
+            Intent restartIntent = new Intent(getApplicationContext(), TripTrackingService.class);
+            restartIntent.setAction(ACTION_RESTART_AFTER_TASK_REMOVED);
+            restartIntent.setPackage(getPackageName());
+            PendingIntent pendingIntent = PendingIntent.getForegroundService(
+                getApplicationContext(),
+                101,
+                restartIntent,
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT
+            );
+            AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager != null) {
+                // Schedule restart in 2 seconds — Android will restart the service via START_STICKY,
+                // but AlarmManager ensures it even when START_STICKY is delayed on kill-heavy ROMs.
+                long triggerAtMs = System.currentTimeMillis() + 2000L;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmManager.canScheduleExactAlarms()) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
+                } else {
+                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
+                }
+                Log.i(TAG, "Watchdog restart scheduled via AlarmManager in 2s");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to schedule watchdog restart: " + e.getMessage());
+        }
     }
 
     private void cancelWatchdogRestart() {
@@ -769,8 +812,9 @@ public class TripTrackingService extends Service {
 
         // 3. Update persistent notification
         String title = "Arraivo: " + (destName != null && !destName.isEmpty() ? destName : "Trip Active");
-        String text = String.format(Locale.US, "Alarm snoozed for %d min • %.1f km remaining",
-            minutes, Math.max(0.0, currentRemainingRoadKm));
+        String text = currentRemainingRoadKm >= 0.0
+            ? String.format(Locale.US, "Alarm snoozed for %d min • %.1f km remaining", minutes, currentRemainingRoadKm)
+            : String.format(Locale.US, "Alarm snoozed for %d min • Calculating road distance...", minutes);
         updateNotification(title, text);
 
         // 4. Schedule exact wake-up via Android AlarmManager
@@ -1009,6 +1053,7 @@ public class TripTrackingService extends Service {
 
     private void resetTripMetrics() {
         cancelSnoozeAlarm();
+        routeManager.reset();
         isSnoozed = false;
         snoozeExpirationTimestamp = 0L;
         snoozeStartTimestamp = 0L;
@@ -1016,8 +1061,10 @@ public class TripTrackingService extends Service {
         prevValidLat = null;
         prevValidLng = null;
         prevValidLocationTime = 0L;
+        curBearingDeg = Float.NaN;
         currentRemainingRoadKm = -1.0;
-        currentRouteType = "pending";
+        currentRouteType = "unavailable";
+        currentRouteSource = "unavailable";
         initialTotalRoadKm = 0.0;
         lastNetworkQueryTime = 0L;
         lastNetworkQueryTravelledKm = 0.0;
@@ -1164,8 +1211,16 @@ public class TripTrackingService extends Service {
         double curLng = location.getLongitude();
         curLatitude = curLat;
         curLongitude = curLng;
-        curAccuracy = location.getAccuracy();
-        curSpeed = location.getSpeed();
+        curAccuracy = location.hasAccuracy() ? location.getAccuracy() : 15.0f;
+        curSpeed = location.hasSpeed() ? location.getSpeed() : 0.0f;
+        if (location.hasBearing() && curSpeed >= GpsMapMatcher.BEARING_MIN_SPEED_MPS) {
+            curBearingDeg = location.getBearing();
+        } else {
+            curBearingDeg = Float.NaN;
+        }
+        final float fixAccuracy = curAccuracy;
+        final float fixBearing = curBearingDeg;
+        final float fixSpeed = curSpeed;
         lastFixTimestamp = now;
 
         // Initialize starting position on first valid fix
@@ -1206,88 +1261,124 @@ public class TripTrackingService extends Service {
             "Native GPS Fix: (%.6f, %.6f) | Accuracy: %.1fm | Travelled: %.2f km",
             curLat, curLng, curAccuracy, accumulatedTravelledKm));
 
-        // 4. Update initial baseline distance estimate if not yet set
-        if (currentRemainingRoadKm < 0) {
+        // 4. Keep initial baseline unset — road distance is unavailable until first verified route
+        //    STRICT RULE: Never assign straight-line Haversine as currentRemainingRoadKm.
+        //    Leave currentRemainingRoadKm = -1.0 and currentRouteType = "unavailable" until
+        //    queryBackendRouteAndEvaluate() returns a verified offline A*, online OSRM, or cached route.
+        if (currentRemainingRoadKm < 0 && initialTotalRoadKm <= 0.0) {
             double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
-            currentRemainingRoadKm = Math.round(straightKm * 100.0) / 100.0;
-            currentRouteType = "pending";
-            if (initialTotalRoadKm <= 0.0) initialTotalRoadKm = currentRemainingRoadKm;
+            Log.d(TAG, String.format(Locale.US, "Straight-line reference (not road distance): %.2f km — awaiting verified road route", straightKm));
         }
 
         // Publish live state snapshot to listeners immediately on every 5s fix
         updateSnapshotAndNotification();
         checkAndTriggerAlarm();
 
-        // 5. Dispatch live road distance recalculation on every 5s GPS fix using latest coordinates
+        // 5. Dispatch live map-matching, rerouting, and 4-tier road distance evaluation
         long currentSeq = routeQuerySeq.incrementAndGet();
         if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
-            backgroundExecutor.execute(() -> queryBackendRouteAndEvaluate(curLat, curLng, currentSeq));
+            backgroundExecutor.execute(() ->
+                queryBackendRouteAndEvaluate(curLat, curLng, fixAccuracy, fixBearing, fixSpeed, now, currentSeq));
         }
     }
 
+    private static double[] toFlatLatLng(double[][] lngLatCoords) {
+        if (lngLatCoords == null || lngLatCoords.length == 0) return null;
+        double[] flat = new double[lngLatCoords.length * 2];
+        for (int i = 0; i < lngLatCoords.length; i++) {
+            flat[i * 2] = lngLatCoords[i][1];
+            flat[i * 2 + 1] = lngLatCoords[i][0];
+        }
+        return flat;
+    }
+
+    private static double[] computeCumulativeRemainingStatic(double[] flatLatLng) {
+        if (flatLatLng == null || flatLatLng.length < 4) return new double[0];
+        int n = flatLatLng.length / 2;
+        double[] cum = new double[n];
+        double running = 0.0;
+        cum[n - 1] = 0.0;
+        for (int i = n - 2; i >= 0; i--) {
+            running += calculateHaversineStatic(
+                flatLatLng[i * 2], flatLatLng[i * 2 + 1],
+                flatLatLng[(i + 1) * 2], flatLatLng[(i + 1) * 2 + 1]);
+            cum[i] = Math.round(running * 100.0) / 100.0;
+        }
+        return cum;
+    }
+
+    private void updateCachedRouteFromGeometry(double distKm, double[] flatLatLng) {
+        if (flatLatLng == null || flatLatLng.length < 4) return;
+        try {
+            int nPts = flatLatLng.length / 2;
+            double[] cLats = new double[nPts];
+            double[] cLngs = new double[nPts];
+            for (int i = 0; i < nPts; i++) {
+                cLats[i] = flatLatLng[i * 2];
+                cLngs[i] = flatLatLng[i * 2 + 1];
+            }
+            cachedRoute = new CachedRoute(
+                destLat, destLng, destName, alertDistanceKm,
+                distKm, cLats, cLngs, computeCumulativeRemainingStatic(flatLatLng),
+                System.currentTimeMillis()
+            );
+        } catch (Exception ignored) {}
+    }
+
     /**
-     * Computes road distance via native offline A* graph engine or backend /calculate-distance.
-     * Guaranteed to use the user's latest GPS fix and discards any stale in-flight response.
+     * Evaluates GPS map matching, dynamic off-route hysteresis rerouting, and 4-tier routing priority:
+     *   1. offline_astar (native OSM graph packs via AStarRouter)
+     *   2. online_osrm (backend /calculate-distance or direct live OSRM)
+     *   3. cached_road (verified polyline corridor projection)
+     *   4. unavailable (never misreports straight-line Haversine or triggers alarm)
      */
-    private void queryBackendRouteAndEvaluate(double curLat, double curLng, long currentSeq) {
+    private void queryBackendRouteAndEvaluate(
+            double curLat, double curLng,
+            float accuracyM, float bearingDeg, float speedMps, long fixTimeMs, long currentSeq) {
         if (Math.abs(destLat) < 0.0001 && Math.abs(destLng) < 0.0001) return;
 
         // Skip executing this queued query if a newer GPS fix was already dispatched
         if (currentSeq < routeQuerySeq.get()) {
             Log.d(TAG, String.format(Locale.US,
-                "Pre-empting obsolete route query before network dispatch (Seq %d < Latest %d)",
+                "Pre-empting obsolete route query before evaluation (Seq %d < Latest %d)",
                 currentSeq, routeQuerySeq.get()));
             return;
         }
 
-        double distKm = -1.0;
-        boolean alert = false;
-        double durMin = 0.0;
-        String durText = "";
-        String routeType = "road";
-        boolean routeFound = false;
+        final AStarRouter router = AStarRouter.getInstance(getApplicationContext());
+        final GpsMapMatcher.NetworkAccess network =
+            (router != null && router.isLoaded()) ? router.acquireNetworkForPoint(curLat, curLng) : null;
 
-        // 1. Native Offline A* Pathfinding (Custom Zero-Network Graph Engine)
-        try {
-            AStarRouter router = AStarRouter.getInstance(getApplicationContext());
-            if (router != null && router.isLoaded()) {
-                AStarRouter.RouteResult astarRes = router.routeAStar(curLat, curLng, destLat, destLng);
-                if (astarRes != null && astarRes.success) {
-                    distKm = astarRes.distanceKm;
-                    durMin = astarRes.durationMin;
-                    durText = astarRes.durationText;
-                    routeType = "road";
-                    routeFound = true;
-
-                    // Automatically cache A* route geometry for offline display and map-matching
-                    if (astarRes.coordinates != null && astarRes.coordinates.length > 1) {
-                        try {
-                            int nPts = astarRes.coordinates.length;
-                            double[] cLats = new double[nPts];
-                            double[] cLngs = new double[nPts];
-                            for (int i = 0; i < nPts; i++) {
-                                cLngs[i] = astarRes.coordinates[i][0];
-                                cLats[i] = astarRes.coordinates[i][1];
-                            }
-                            cachedRoute = new CachedRoute(
-                                destLat, destLng, destName, alertDistanceKm,
-                                distKm, cLats, cLngs, astarRes.cumulativeRemainingKm,
-                                System.currentTimeMillis()
-                            );
-                        } catch (Exception ignored) {}
-                    }
-
-                    Log.i(TAG, String.format(Locale.US,
-                        "Native Offline A* Distance (Seq %d): %.2f km (road, %.1f ms, %d edges) | Travelled: %.2f km | Duration: %s",
-                        currentSeq, distKm, astarRes.calculationTimeMs, astarRes.edgeCount, accumulatedTravelledKm, durText));
-                }
+        TripRouteManager.RouteProvider offlineProvider = (oLat, oLng, dLat, dLng, brg) -> {
+            if (router == null || !router.isLoaded()) {
+                return TripRouteManager.ProviderResult.failure("offline_graph_not_loaded");
             }
-        } catch (Exception astarEx) {
-            Log.w(TAG, "Native Offline A* attempt notice: " + astarEx.getMessage());
-        }
+            try {
+                AStarRouter.RouteResult astarRes = router.routeAStar(oLat, oLng, dLat, dLng, brg);
+                if (astarRes != null && astarRes.success && Double.isFinite(astarRes.distanceKm) && astarRes.distanceKm >= 0.0) {
+                    double[] flat = toFlatLatLng(astarRes.coordinates);
+                    if (flat != null && flat.length >= 4) {
+                        updateCachedRouteFromGeometry(astarRes.distanceKm, flat);
+                    }
+                    Log.i(TAG, String.format(Locale.US,
+                        "Native Offline A* Distance (Seq %d, pack=%s): %.2f km (%.1f ms, %d edges) | Duration: %s",
+                        currentSeq, astarRes.packId, astarRes.distanceKm, astarRes.calculationTimeMs,
+                        astarRes.edgeCount, astarRes.durationText));
+                    return new TripRouteManager.ProviderResult(
+                        true, astarRes.distanceKm, astarRes.durationMin, astarRes.durationText,
+                        flat, astarRes.edgeIds, ""
+                    );
+                }
+                return TripRouteManager.ProviderResult.failure(
+                    astarRes != null && astarRes.errorReason != null ? astarRes.errorReason : "offline_unavailable"
+                );
+            } catch (Exception astarEx) {
+                return TripRouteManager.ProviderResult.failure("offline_ex:" + astarEx.getMessage());
+            }
+        };
 
-        // 2. FastAPI Backend /calculate-distance fallback (if offline A* not ready or coordinates out of graph)
-        if (!routeFound) {
+        TripRouteManager.RouteProvider onlineProvider = (oLat, oLng, dLat, dLng, brg) -> {
+            // 2a. Try FastAPI backend first
             java.util.List<String> candidateUrls = new java.util.ArrayList<>();
             if (backendUrl != null && !backendUrl.trim().isEmpty() && !backendUrl.contains("localhost") && !backendUrl.contains("127.0.0.1")) {
                 candidateUrls.add(backendUrl);
@@ -1301,12 +1392,13 @@ public class TripTrackingService extends Service {
             for (String baseUrl : candidateUrls) {
                 if (baseUrl == null || baseUrl.trim().isEmpty()) continue;
                 String endpoint = baseUrl.replaceAll("/+$", "") + "/calculate-distance";
+                HttpURLConnection conn = null;
                 try {
                     JSONObject jsonRequest = new JSONObject();
-                    jsonRequest.put("current_latitude", curLat);
-                    jsonRequest.put("current_longitude", curLng);
-                    jsonRequest.put("destination_latitude", destLat);
-                    jsonRequest.put("destination_longitude", destLng);
+                    jsonRequest.put("current_latitude", oLat);
+                    jsonRequest.put("current_longitude", oLng);
+                    jsonRequest.put("destination_latitude", dLat);
+                    jsonRequest.put("destination_longitude", dLng);
                     jsonRequest.put("alert_distance", alertDistanceKm);
                     jsonRequest.put("accumulated_travelled_km", accumulatedTravelledKm);
                     if (startLat != null) jsonRequest.put("start_latitude", startLat);
@@ -1316,96 +1408,163 @@ public class TripTrackingService extends Service {
                     jsonRequest.put("accuracy", curAccuracy);
 
                     byte[] postBytes = jsonRequest.toString().getBytes(StandardCharsets.UTF_8);
-
-                    URL url = new URL(endpoint);
-                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn = (HttpURLConnection) new URL(endpoint).openConnection();
                     conn.setRequestMethod("POST");
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                     conn.setRequestProperty("Accept", "application/json");
                     conn.setConnectTimeout(2500);
                     conn.setReadTimeout(2500);
                     conn.setDoOutput(true);
-
                     try (OutputStream os = conn.getOutputStream()) {
                         os.write(postBytes);
                         os.flush();
                     }
-
-                    int code = conn.getResponseCode();
-                    if (code == 200) {
+                    if (conn.getResponseCode() == 200) {
                         try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                             StringBuilder sb = new StringBuilder();
                             String line;
                             while ((line = reader.readLine()) != null) sb.append(line);
                             JSONObject jsonResponse = new JSONObject(sb.toString());
-
-                            distKm = jsonResponse.getDouble("distance_km");
-                            alert = jsonResponse.getBoolean("alert");
-                            if (jsonResponse.has("duration_min") && !jsonResponse.isNull("duration_min")) {
-                                durMin = jsonResponse.getDouble("duration_min");
-                            }
-                            if (jsonResponse.has("duration_text") && !jsonResponse.isNull("duration_text")) {
-                                durText = jsonResponse.getString("duration_text");
-                            }
-                            if (jsonResponse.has("route_type") && !jsonResponse.isNull("route_type")) {
-                                routeType = jsonResponse.getString("route_type");
-                            }
-                            routeFound = true;
-
-                            if (jsonResponse.has("route_geometry") && !jsonResponse.isNull("route_geometry")) {
-                                try {
+                            String respType = jsonResponse.optString("route_type", "road");
+                            boolean isValidResp = !jsonResponse.isNull("distance_km")
+                                && jsonResponse.optBoolean("is_valid", true)
+                                && !"unavailable".equals(respType)
+                                && !"straight_line".equals(respType);
+                            if (isValidResp) {
+                                double dKm = jsonResponse.getDouble("distance_km");
+                                double dMin = !jsonResponse.isNull("duration_min") ? jsonResponse.optDouble("duration_min", 0.0) : 0.0;
+                                String dText = !jsonResponse.isNull("duration_text") ? jsonResponse.optString("duration_text", "") : "";
+                                double[] flat = null;
+                                if (jsonResponse.has("route_geometry") && !jsonResponse.isNull("route_geometry")) {
                                     CachedRoute cr = parseCachedRouteJson(jsonResponse.toString());
-                                    if (cr != null) {
+                                    if (cr != null && cr.lats != null && cr.lats.length > 1) {
                                         cachedRoute = cr;
                                         saveCachedRouteToFile(getApplicationContext(), jsonResponse.toString());
-                                        Log.i(TAG, "Saved backend route geometry to cache: points=" + cr.lats.length);
+                                        flat = new double[cr.lats.length * 2];
+                                        for (int k = 0; k < cr.lats.length; k++) {
+                                            flat[k * 2] = cr.lats[k];
+                                            flat[k * 2 + 1] = cr.lngs[k];
+                                        }
                                     }
-                                } catch (Exception ignored) {}
+                                }
+                                Log.i(TAG, String.format(Locale.US,
+                                    "Backend Route (Seq %d): %.2f km (%s) | Duration: %s", currentSeq, dKm, respType, dText));
+                                return new TripRouteManager.ProviderResult(true, dKm, dMin, dText, flat, null, "");
                             }
-
-                            Log.i(TAG, String.format(Locale.US,
-                                "Backend Distance (Seq %d): %.2f km (%s) | Travelled: %.2f km | Duration: %s",
-                                currentSeq, distKm, routeType, accumulatedTravelledKm, durText));
-                            break;
                         }
                     }
                 } catch (Exception e) {
                     Log.d(TAG, "Backend attempt to " + endpoint + " failed: " + e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
             }
-        }
 
-        // 3. Reliable offline route matching using cached highway polyline
-        if (!routeFound) {
-            if (cachedRoute != null && (Math.abs(cachedRoute.destLat - destLat) < 0.015 && Math.abs(cachedRoute.destLng - destLng) < 0.015)) {
-                OfflineMatchResult match = cachedRoute.matchLocation(curLat, curLng);
-                if (!match.isOffRoute) {
-                    distKm = match.remainingRoadKm;
-                    durMin = Math.round(Math.max(1.0, (distKm / 45.0) * 60.0) * 10.0) / 10.0;
-                    int totalMins = (int) Math.round(durMin);
-                    durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
-                    routeType = "cached_road";
-                    routeFound = true;
-                    Log.i(TAG, String.format(Locale.US,
-                        "Offline Cached Highway Route (Seq %d): %.2f km (cached_road, crossTrack: %.1fm) | Travelled: %.2f km | Duration: %s",
-                        currentSeq, distKm, match.crossTrackKm * 1000.0, accumulatedTravelledKm, durText));
-                } else {
-                    Log.w(TAG, String.format(Locale.US,
-                        "Offline Route Match: User off-route by %.2f km (> 1.5 km). Falling back to straight_line.",
-                        match.crossTrackKm));
+            // 2b. Live public OSRM routing fallback when offline graph & local backend unavailable
+            String[] osrmUrls = new String[] {
+                String.format(Locale.US, "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson", oLng, oLat, dLng, dLat),
+                String.format(Locale.US, "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson", oLng, oLat, dLng, dLat),
+            };
+            for (String osrmUrl : osrmUrls) {
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL(osrmUrl).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("User-Agent", "TravelDestinationAlarm/2.0 (Android Service)");
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setConnectTimeout(3000);
+                    conn.setReadTimeout(3000);
+                    if (conn.getResponseCode() == 200) {
+                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                            StringBuilder sb = new StringBuilder();
+                            String line;
+                            while ((line = reader.readLine()) != null) sb.append(line);
+                            JSONObject root = new JSONObject(sb.toString());
+                            if ("Ok".equals(root.optString("code")) && root.has("routes")) {
+                                JSONArray routes = root.getJSONArray("routes");
+                                if (routes.length() > 0) {
+                                    JSONObject r0 = routes.getJSONObject(0);
+                                    double meters = r0.optDouble("distance", -1.0);
+                                    double secs = r0.optDouble("duration", 0.0);
+                                    if (Double.isFinite(meters) && meters >= 0.0) {
+                                        double dKm = Math.round((meters / 1000.0) * 100.0) / 100.0;
+                                        double dMin = Math.round(Math.max(0.0, secs / 60.0) * 10.0) / 10.0;
+                                        String dText = TripRouteManager.formatDuration(dMin);
+                                        double[] flat = null;
+                                        JSONObject geom = r0.optJSONObject("geometry");
+                                        if (geom != null && geom.has("coordinates")) {
+                                            JSONArray coordsArr = geom.getJSONArray("coordinates");
+                                            flat = new double[coordsArr.length() * 2];
+                                            for (int k = 0; k < coordsArr.length(); k++) {
+                                                JSONArray pt = coordsArr.getJSONArray(k);
+                                                flat[k * 2] = pt.getDouble(1);
+                                                flat[k * 2 + 1] = pt.getDouble(0);
+                                            }
+                                            updateCachedRouteFromGeometry(dKm, flat);
+                                        }
+                                        Log.i(TAG, String.format(Locale.US,
+                                            "Live OSRM Route (Seq %d): %.2f km | Duration: %s", currentSeq, dKm, dText));
+                                        return new TripRouteManager.ProviderResult(true, dKm, dMin, dText, flat, null, "");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.d(TAG, "Direct OSRM attempt failed: " + e.getMessage());
+                } finally {
+                    if (conn != null) conn.disconnect();
                 }
             }
-        }
+            return TripRouteManager.ProviderResult.failure("online_unreachable");
+        };
 
-        // Complete offline fallback: Straight-line Haversine distance
-        if (!routeFound) {
+        TripRouteManager.CachedRouteSupplier cachedSupplier = () -> {
+            CachedRoute cr = cachedRoute;
+            if (cr == null || cr.lats == null || cr.lngs == null || cr.lats.length < 2) {
+                return null;
+            }
+            if (Math.abs(cr.destLat - destLat) >= 0.015 || Math.abs(cr.destLng - destLng) >= 0.015) {
+                return null;
+            }
+            double[] flat = new double[cr.lats.length * 2];
+            for (int k = 0; k < cr.lats.length; k++) {
+                flat[k * 2] = cr.lats[k];
+                flat[k * 2 + 1] = cr.lngs[k];
+            }
+            double durMin = Math.max(1.0, (cr.totalDistanceKm / 45.0) * 60.0);
+            return new TripRouteManager.CachedRouteData(cr.totalDistanceKm, durMin, flat);
+        };
+
+        TripRouteManager.RouteUpdate upd = routeManager.updatePosition(
+            curLat, curLng, destLat, destLng,
+            fixTimeMs, accuracyM, bearingDeg, speedMps,
+            network, offlineProvider, onlineProvider, cachedSupplier
+        );
+
+        double distKm = -1.0;
+        double durMin = 0.0;
+        String durText = "Unavailable";
+        String routeType = "unavailable";
+        String routeSource = "unavailable";
+
+        if (upd != null && upd.valid && upd.isVerifiedRoad && Double.isFinite(upd.distanceKm) && upd.distanceKm >= 0.0) {
+            distKm = upd.distanceKm;
+            durMin = Double.isFinite(upd.durationMin) ? upd.durationMin : 0.0;
+            durText = upd.durationText != null ? upd.durationText : TripRouteManager.formatDuration(durMin);
+            routeType = upd.routeType;
+            routeSource = upd.routeSource.sourceKey;
+            if (upd.rerouted && upd.geometryLatLng != null && upd.geometryLatLng.length >= 4) {
+                updateCachedRouteFromGeometry(distKm, upd.geometryLatLng);
+            }
+            Log.i(TAG, String.format(Locale.US,
+                "Route Update (Seq %d, src=%s, match=%s, rerouted=%b): %.2f km (%s) | Travelled: %.2f km | ETA: %s",
+                currentSeq, routeSource, upd.matchStatus, upd.rerouted, distKm, routeType, accumulatedTravelledKm, durText));
+        } else {
             double straightKm = calculateHaversineKm(curLat, curLng, destLat, destLng);
-            distKm = Math.round(straightKm * 100.0) / 100.0;
-            durMin = Math.round(Math.max(1.0, (distKm / 45.0) * 60.0) * 10.0) / 10.0;
-            int totalMins = (int) Math.round(durMin);
-            durText = totalMins < 60 ? (totalMins + " min") : ((totalMins / 60) + " hr " + (totalMins % 60) + " min");
-            routeType = "straight_line";
-            Log.i(TAG, String.format(Locale.US, "Offline Direct Fallback (No cached road): %.2f km (straight_line)", distKm));
+            Log.i(TAG, String.format(Locale.US,
+                "Route Unavailable (Seq %d, reason=%s): Straight-line ref %.2f km. Alarm paused until verified road route.",
+                currentSeq, upd != null ? upd.errorReason : "unknown", straightKm));
         }
 
         // STALE RESPONSE PROTECTION: Discard response only if a newer response was ALREADY applied
@@ -1419,16 +1578,18 @@ public class TripTrackingService extends Service {
         }
 
         long now = System.currentTimeMillis();
-        currentRemainingRoadKm = distKm;
+        currentRemainingRoadKm = distKm;  // -1.0 when unavailable
         currentDurationMin = durMin;
         currentDurationText = durText;
         currentRouteType = routeType;
+        currentRouteSource = routeSource;
         lastNetworkQueryTime = now;
         lastNetworkQueryTravelledKm = accumulatedTravelledKm;
         lastNetworkQueryRoadKm = distKm;
         lastNetworkQueryLat = curLat;
         lastNetworkQueryLng = curLng;
-        if (initialTotalRoadKm <= 0.0) {
+        // Only update initialTotalRoadKm from a verified road route — never from unavailable
+        if (initialTotalRoadKm <= 0.0 && distKm > 0.0 && ("road".equals(routeType) || "cached_road".equals(routeType))) {
             initialTotalRoadKm = distKm + accumulatedTravelledKm;
         }
 
@@ -1521,7 +1682,7 @@ public class TripTrackingService extends Service {
             lastFixTimestamp,
             timestampIso,
             Math.round(accumulatedTravelledKm * 100.0) / 100.0,
-            Math.round(currentRemainingRoadKm * 100.0) / 100.0,
+            currentRemainingRoadKm >= 0.0 ? Math.round(currentRemainingRoadKm * 100.0) / 100.0 : -1.0,
             Math.round(finalInitialKm * 100.0) / 100.0,
             alertDistanceKm,
             currentDurationMin,
@@ -1555,10 +1716,16 @@ public class TripTrackingService extends Service {
 
         // Update persistent Notification on lock screen / status bar
         String notifTitle = "Arraivo: " + (destName != null && !destName.isEmpty() ? destName : "Trip Active");
-        String notifText = String.format(Locale.US, "%.1f km remaining • %.1f km travelled",
-            Math.max(0.0, currentRemainingRoadKm), accumulatedTravelledKm);
-        if (currentDurationText != null && !currentDurationText.isEmpty()) {
-            notifText += " (" + currentDurationText + ")";
+        String notifText;
+        if (currentRemainingRoadKm >= 0.0) {
+            notifText = String.format(Locale.US, "%.1f km remaining • %.1f km travelled",
+                currentRemainingRoadKm, accumulatedTravelledKm);
+            if (currentDurationText != null && !currentDurationText.isEmpty() && !"Unavailable".equals(currentDurationText)) {
+                notifText += " (" + currentDurationText + ")";
+            }
+        } else {
+            // Road distance not yet verified — show travelled distance only, never show -1 km
+            notifText = String.format(Locale.US, "%.1f km travelled • Calculating road distance...", accumulatedTravelledKm);
         }
         updateNotification(notifTitle, notifText);
     }
@@ -1751,6 +1918,7 @@ public class TripTrackingService extends Service {
 
     private void stopForegroundService() {
         Log.i(TAG, "stopForegroundService: Completely stopping native trip tracking, alarm audio, notifications, and foreground mode");
+        explicitStopInProgress = true;
         cancelWatchdogRestart();
         cancelSnoozeAlarm();
         clearTripStateFromPreferences();
@@ -1794,15 +1962,24 @@ public class TripTrackingService extends Service {
 
     @Override
     public void onDestroy() {
-        Log.i(TAG, "onDestroy invoked: Completely tearing down TripTrackingService");
+        boolean preserveForRestart = isRunning && !explicitStopInProgress
+            && (Math.abs(destLat) > 0.0001 || Math.abs(destLng) > 0.0001);
+        Log.i(TAG, "onDestroy invoked (preserveForRestart=" + preserveForRestart + ")");
         isRunning = false;
         activeInstance = null;
         try {
             unregisterReceiver(snoozeBroadcastReceiver);
         } catch (Exception ignored) {}
-        cancelWatchdogRestart();
-        cancelSnoozeAlarm();
-        stopNativeLocationUpdates();
+        if (!preserveForRestart) {
+            cancelWatchdogRestart();
+            cancelSnoozeAlarm();
+            stopNativeLocationUpdates();
+        } else if (fusedLocationClient != null && locationCallback != null) {
+            try {
+                fusedLocationClient.removeLocationUpdates(locationCallback);
+            } catch (Exception ignored) {}
+            locationCallback = null;
+        }
         releaseWakeLock();
         if (backgroundExecutor != null && !backgroundExecutor.isShutdown()) {
             backgroundExecutor.shutdown();
@@ -1810,18 +1987,20 @@ public class TripTrackingService extends Service {
         try {
             AlarmPlayer.getInstance(this).stopAlarm();
         } catch (Exception ignored) {}
-        try {
-            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager != null) {
-                manager.cancel(NOTIFICATION_ID);
-                manager.cancel(ALARM_NOTIFICATION_ID);
-                manager.cancelAll();
-            }
-        } catch (Exception ignored) {}
+        if (!preserveForRestart) {
+            try {
+                NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) {
+                    manager.cancel(NOTIFICATION_ID);
+                    manager.cancel(ALARM_NOTIFICATION_ID);
+                    manager.cancelAll();
+                }
+            } catch (Exception ignored) {}
+        }
         latestSnapshot = new TripSnapshot(
             false, 0.0, 0.0, 0.0f, 0.0f, 0L, "",
             0.0, -1.0, 0.0, alertDistanceKm > 0 ? alertDistanceKm : 3.0,
-            0.0, "", "", "road", false, false, "Trip ended", false,
+            0.0, "", "", "unavailable", false, false, "Trip ended", false,
             0.0, 0.0, "Destination", false, 0L, false
         );
         super.onDestroy();

@@ -198,5 +198,98 @@ assert(
 );
 assert(dirUrlNamed.endsWith('&travelmode=driving'), 'Directions URL includes driving mode');
 
+// 15. 4-Tier Routing Priority & Strict Unavailable Compliance Tests
+console.log('--- 4-Tier Routing Priority & Unavailable Compliance Tests ---');
+const { calculateDistance, saveTripRouteToCache } = await import('./api.js');
+
+// Stub minimal browser globals in Node to exercise calculateDistance priorities directly
+const memStorage = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
+  setItem: (k, v) => memStorage.set(k, String(v)),
+  removeItem: (k) => memStorage.delete(k),
+};
+const origFetch = globalThis.fetch;
+
+try {
+  // 15.1 Priority 1: Native offline_astar must take precedence even if fetch/backend would return something else
+  globalThis.window = {
+    Capacitor: {
+      isNativePlatform: () => true,
+      Plugins: {
+        LocationEnabler: {
+          calculateRouteOffline: async () => ({
+            success: true,
+            distance_km: 12.4,
+            duration_min: 18,
+            duration_text: '18 min',
+            route_type: 'road',
+            route_source: 'offline_astar',
+            coordinates: [[79.4861, 11.9401], [79.4320, 11.7580]],
+          }),
+        },
+      },
+    },
+  };
+  let fetchCalled = false;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    throw new Error('should not hit network when offline_astar succeeds');
+  };
+  const p1 = await calculateDistance({
+    currentLat: 11.9401,
+    currentLng: 79.4861,
+    destLat: 11.7580,
+    destLng: 79.4320,
+    alertDistance: 3.0,
+  });
+  assert(p1.distance_km === 12.4 && p1.route_type === 'road' && p1.is_valid === true, '15.1 Offline A* returned verified distance');
+  assert(p1.route_source === 'offline_astar' && !fetchCalled, '15.1 Offline A* beat network backend without calling fetch');
+
+  // 15.2 Priority 4: When offline, online, and cache are all unavailable -> unavailable (never Haversine, never triggers alarm)
+  globalThis.window = { Capacitor: { isNativePlatform: () => false } };
+  memStorage.clear();
+  globalThis.fetch = async () => {
+    throw new Error('network down');
+  };
+  const p4 = await calculateDistance({
+    currentLat: 13.0827,
+    currentLng: 80.2707,
+    destLat: 13.0850,
+    destLng: 80.2720, // ~0.3 km straight line, well inside alertDistance=5.0
+    alertDistance: 5.0,
+  });
+  assert(p4.distance_km === null && p4.road_distance_km === null, '15.2 Unavailable returns distance_km=null (never Haversine)');
+  assert(p4.route_type === 'unavailable' && p4.is_valid === false, '15.2 Unavailable marks is_valid=false');
+  assert(p4.alert === false, '15.2 Unavailable NEVER triggers alarm even when straight_line < alertDistance');
+  assert(p4.straight_line_km > 0 && p4.straight_line_km < 5.0, '15.2 Straight-line kept strictly in straight_line_km');
+
+  // 15.3 Priority 3: Cached road polyline used cleanly when routing offline & on-corridor
+  saveTripRouteToCache(11.7580, 79.4320, {
+    destination_latitude: 11.7580,
+    destination_longitude: 79.4320,
+    total_distance_km: 22.0,
+    coordinates: [
+      [79.4861, 11.9401],
+      [79.4600, 11.8500],
+      [79.4320, 11.7580],
+    ],
+  });
+  const p3 = await calculateDistance({
+    currentLat: 11.8500,
+    currentLng: 79.4600,
+    destLat: 11.7580,
+    destLng: 79.4320,
+    alertDistance: 3.0,
+  });
+  assert(p3.route_type === 'cached_road' && p3.is_valid === true, `15.3 Cached road fallback activated cleanly (got ${p3.route_type})`);
+  assert(p3.distance_km > 8.0 && p3.distance_km < 14.0, `15.3 Cached road trimmed remaining distance=${p3.distance_km} km`);
+} finally {
+  globalThis.fetch = origFetch;
+  delete globalThis.window;
+  delete globalThis.localStorage;
+}
+
+
 console.log('--- All Frontend Calculation Tests Passed Successfully! ---');
 

@@ -382,6 +382,7 @@ public class LocationEnablerPlugin extends Plugin {
             ret.put("isDownloading", manager.isDownloading());
             ret.put("progress", manager.getProgressPercent());
             ret.put("version", manager.getCurrentVersion());
+            ret.put("statusMessage", manager.getLastStatusMessage());
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Could not get graph status: " + e.getMessage());
@@ -442,18 +443,37 @@ public class LocationEnablerPlugin extends Plugin {
                 return;
             }
 
-            AStarRouter.RouteResult result = router.routeAStar(sLat, sLng, dLat, dLng);
+            Double bearingObj = call.getDouble("bearing");
+            float bearingDeg = bearingObj != null ? bearingObj.floatValue() : Float.NaN;
+            AStarRouter.RouteResult result = router.routeAStar(sLat, sLng, dLat, dLng, bearingDeg);
 
             JSObject ret = new JSObject();
             ret.put("success", result.success);
-            ret.put("distance_km", result.distanceKm);
-            ret.put("road_distance_km", "road".equals(result.routeType) ? result.distanceKm : null);
-            ret.put("duration_min", result.durationMin);
+            ret.put("distance_km", Double.isFinite(result.distanceKm) ? result.distanceKm : org.json.JSONObject.NULL);
+            ret.put("road_distance_km", (result.success && "road".equals(result.routeType) && Double.isFinite(result.distanceKm))
+                    ? result.distanceKm : org.json.JSONObject.NULL);
+            ret.put("duration_min", Double.isFinite(result.durationMin) ? result.durationMin : org.json.JSONObject.NULL);
             ret.put("duration_text", result.durationText);
             ret.put("route_type", result.routeType);
+            ret.put("route_source", result.routeSource);
+            ret.put("pack_id", result.packId);
+            ret.put("error_reason", result.errorReason);
             ret.put("edge_count", result.edgeCount);
-            ret.put("calculation_time_ms", result.calculationTimeMs);
+            ret.put("calculation_time_ms", Double.isFinite(result.calculationTimeMs) ? result.calculationTimeMs : 0.0);
             ret.put("message", result.message);
+
+            if (Double.isFinite(result.matchedStartLat) && Double.isFinite(result.matchedStartLng)) {
+                com.getcapacitor.JSArray ms = new com.getcapacitor.JSArray();
+                ms.put(result.matchedStartLat);
+                ms.put(result.matchedStartLng);
+                ret.put("matched_start", ms);
+            }
+            if (Double.isFinite(result.matchedDestLat) && Double.isFinite(result.matchedDestLng)) {
+                com.getcapacitor.JSArray md = new com.getcapacitor.JSArray();
+                md.put(result.matchedDestLat);
+                md.put(result.matchedDestLng);
+                ret.put("matched_dest", md);
+            }
 
             // Convert coordinates to JSONArray
             com.getcapacitor.JSArray coordsArr = new com.getcapacitor.JSArray();

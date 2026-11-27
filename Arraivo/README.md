@@ -1,10 +1,79 @@
 # 🚌 TravelAlarm / Arrivo — Complete Application Documentation
 
-A full-stack, mobile-first transit alarm application designed for bus, train, sleeper coach, and commuter passengers. Built to faithfully match the **10-screen Reference UI Showcase**, featuring warm cream backgrounds, electric blue action cards, emerald green tracking banners, glowing golden alarm accents, real-time GPS geolocation, and an accurate distance-based wake-up alarm engine.
+A full-stack, mobile-first destination alarm application designed for bus, train, sleeper coach, and commuter passengers, engineered for offline-first highway & city road routing across India without altering the 10-screen Reference UI.
 
 ---
 
-## 📱 10 Screens Implemented From Reference UI
+## 🏗️ End-to-End Architecture
+
+```
+Existing Arraivo UI (React 18 + Vite + Capacitor)  [Preserved 100% Untouched]
+  │
+  ▼  4-Tier Priority Client & Native Service
+GPS Tracking + Trip Manager (TripTrackingService.java + api.js)
+  │  • Continuous FusedLocation updates (5s target interval), wake locks, Boot/Task recovery
+  │  • 150m accuracy filter, 72 m/s glitch rejection, cumulative movement deltas
+  ▼
+Offline Routing Engine (Python & Zero-Copy Java mmap)
+  ├── GpsMapMatcher         : Directional/one-way heading scoring & polyline snapping
+  ├── MappedGraphPack       : Memory-mapped ARVG v2 + ARVS v2 grid spatial queries
+  ├── RoadPathfinder        : Multi-candidate A* & exact Dijkstra reference equivalence
+  └── TripRouteManager      : Hysteresis rerouting (>=2 off-route fixes + 10s cooldown / 350m extreme)
+  │
+  ▼  Strictly Prioritized Routing Fallback Chain
+  1. offline_astar   — Local OSM graph packs (regional pack or cross-region backbone stitch)
+  2. online_osrm     — FastAPI /calculate-distance or direct public OSRM when offline unavailable
+  3. cached_road     — Trimmed polyline projection along last verified corridor (<= 1.5 km cross-track)
+  4. unavailable     — Explicit unavailable (`null` / `-1.0`); NEVER masks straight-line Haversine or triggers alarms
+  │
+  ▼
+Existing Arraivo Alarm Service (AlarmPlayer + Notification Channels + 5-min Exact AlarmManager Snooze)
+```
+
+---
+
+## 🗺️ OpenStreetMap India Road Graph & Binary Formats (`ARVG v2` / `ARVS v2`)
+
+Graphs are compiled directly from official **Geofabrik India Regional OpenStreetMap PBF extracts** (`data/zones/`) using pyosmium + vectorized NumPy (`backend/offline_routing/osm_graph_compiler.py`) — zero synthetic hubs or placeholder roads.
+
+### Verified Dataset & Compiled Packs (`backend/offline_routing/dist/`)
+
+| Pack ID | Scope | Nodes | Directed Edges | Geometry Points | Size | Default First-Launch |
+|---|---|---:|---:|---:|---:|---|
+| `india_backbone` | All-India NH/SH (`motorway`, `trunk`, `primary`, `secondary`, links) | 634,046 | 1,106,042 | 9,916,187 | 119.3 MB | Yes |
+| `south_tn_kl` | Tamil Nadu, Kerala, Puducherry, Bengaluru, Mysuru (full streets) | 3,249,696 | 7,997,400 | 30,827,123 | 519.7 MB | Yes |
+| `north_east` | North-Eastern India zone (Assam, Meghalaya, NE states) | 467,128 | 1,082,780 | 7,887,923 | 103.9 MB | On-demand |
+
+All 6 official Geofabrik India regional PBFs (`north-eastern`, `western`, `northern`, `eastern`, `central`, `southern`, totaling 9,683,115 routable ways) are stored MD5-verified under `data/zones/`. Additional regional packs (`west`, `north`, `south_ka_ap_ts`, `east`, `central`) can be compiled on demand via `build_india_graph.py`.
+
+**ODbL Attribution:** Road data © OpenStreetMap contributors, licensed under the Open Database License (ODbL 1.0) via Geofabrik extracts.
+
+### Binary Format Layout (`FORMAT_VERSION = 2`)
+
+- **`ARVG` (`*_roads.bin`)**: Little-endian memory-mappable CSR graph:
+  - **Header (64 B)**: `<4sIIIIIffff24x` (`magic`, `version=2`, `flags`, `num_nodes`, `num_edges`, `num_geom`, `bbox`)
+  - **Nodes (`16 B × N`)**: `<qff` (`osm_id` int64, `lat` float32, `lng` float32)
+  - **CSR Offsets (`4 B × (N+1)`)**: `<I`
+  - **Edges (`24 B × E`)**: `<IIfBBBBIHH` (`edge_id`, `target_idx`, `length_m`, `hw_type`, `oneway`, `max_speed`, `flags`, `geom_offset`, `geom_length`, `reserved`)
+  - **Geometry (`8 B × G`)**: `<ff` (`lat`, `lng`)
+- **`ARVS` (`*_spatial.bin`)**: 2D uniform segment-rasterized spatial grid (`cell_size_deg`: `0.05°` backbone, `0.008°` regional):
+  - **Header (36 B)**: `<4sIfffffHHI` (`magic`, `version=2`, `bbox`, `cell_size`, `rows`, `cols`, `total_entries`)
+  - **CSR Cell Offsets (`4 B × (rows*cols+1)`)** + **Edge Entries (`4 B × total_entries`)**
+
+### First-Launch Staged Download, Integrity & Byte-Range Resume
+
+- FastAPI serves `/api/offline/graph/manifest` (supports `GET` & `HEAD`), `/api/offline/graph/metadata`, `/api/offline/graph/status`, and HTTP `206` Range-resumable binary downloads at `/api/offline/graph/{filename}`.
+- `GraphDownloadManager.java` verifies available usable storage (`+ 64 MB` headroom), streams `.part` files into `files/offline_graph_staging/`, validates **SHA-256** and **ARVG/ARVS v2** binary headers via `GraphIntegrityVerifier.java` before atomic promotion, and hot-reloads `AStarRouter`.
+
+### Map Matching, A* / Dijkstra Equivalence & Dynamic Rerouting
+
+- **GpsMapMatcher**: Rejects fixes with `accuracy > 150 m`, invalid/oob coordinates, or speeds `> 72 m/s`; scores nearby road candidates using perpendicular distance + velocity-gated heading vs. one-way direction (`> 2.0 m/s`); supports two-stage `150 m -> 600 m` search.
+- **RoadPathfinder**: Admissible Haversine A* heuristic with destination snap-radius slack, bidirectional same-edge reverse-direction support without junction detours, speed-limit duration estimation, and cross-region `local -> backbone -> local` stitching.
+- **TripRouteManager**: Tracks polyline progress (`O(n)`), triggers dynamic rerouting after `2` consecutive off-route fixes past `10s` cooldown (or immediately at `>= 350 m` deviation), and strictly isolates straight-line Haversine to display reference only.
+
+---
+
+## 📱 10 Screens Implemented From Reference UI (Unchanged)
 
 | # | Screen Name | Key Components & Capabilities |
 |---|---|---|
@@ -24,46 +93,52 @@ A full-stack, mobile-first transit alarm application designed for bus, train, sl
 ## 📁 Project Architecture
 
 ```
-travel-alarm/
+Arraivo/
+├── data/
+│   ├── india-latest.osm.pbf                     # Full Geofabrik India PBF (1,638.63 MB)
+│   └── zones/*.osm.pbf                          # 6 official Geofabrik India regional PBF extracts
 ├── backend/
-│   ├── main.py              # FastAPI server: Haversine, OSRM road routing, Trips persistence CRUD
-│   ├── requirements.txt     # Python backend dependencies
-│   ├── trips_data.json      # JSON persistence store for past trips
-│   └── test_backend.py      # Automated tests for distance, alert thresholds, and trips CRUD
+│   ├── main.py                                  # FastAPI server: /calculate-distance, /api/offline/graph/* (Range/HEAD)
+│   ├── requirements.txt                         # FastAPI, Pydantic, NumPy, osmium, pytest
+│   ├── trips_data.json                          # JSON persistence store for trips CRUD
+│   ├── test_backend.py                          # Backend API, manifest/Range streaming & unavailable suite
+│   └── offline_routing/
+│       ├── download_pbf.py                      # MD5-verified Geofabrik India & regional PBF downloader
+│       ├── osm_graph_compiler.py                # Vectorized NumPy + pyosmium ARVG/ARVS v2 compiler
+│       ├── build_india_graph.py                 # Multi-pack OSM binary builder & manifest generator
+│       ├── graph_format.py                      # ARVG/ARVS v2 format spec & UTC manifest helper
+│       ├── osm_processor.py                     # PyOsmium PBF entrypoint delegating to v2 compiler
+│       ├── mapped_pack.py                       # Zero-copy mmap ARVG/ARVS v2 reader & triangle-pruned spatial lookup
+│       ├── map_matcher.py                       # GPS accuracy/glitch filter, directional & continuity map matching
+│       ├── road_pathfinder.py                   # Admissible multi-candidate A* & exact Dijkstra reference
+│       ├── route_manager.py                     # 4-tier routing priority & hysteresis dynamic rerouting controller
+│       ├── astar_router.py                      # Multi-pack router + cross-region local->backbone->local stitching
+│       ├── test_astar.py                        # Nationwide multi-pack A* vs Dijkstra verification suite
+│       ├── test_map_matching_and_reroute.py     # Map-matching, glitch recovery & hysteresis reroute tests
+│       ├── test_cross_language.py               # Python vs Java binary & A*/Dijkstra equivalence verifier
+│       └── dist/                                # Compiled ARVG/ARVS v2 packs + manifest.json + metadata.json
 ├── frontend/
-│   ├── android/             # Capacitor Android project files
-│   │   ├── app/src/main/
-│   │   │   ├── AndroidManifest.xml   # Fine location, vibration, background sensor permissions
-│   │   │   └── java/com/Praveen/Arrivo/
-│   │   │       ├── MainActivity.java
-│   │   │       └── LocationEnablerPlugin.java
-│   ├── index.html           # Viewport configuration & Leaflet CDN
-│   ├── package.json         # React 18, Vite 5, Capacitor 8, Lucide React
-│   ├── .env.example         # Configuration placeholders
-│   ├── src/
-│   │   ├── main.jsx         # React DOM bootstrap
-│   │   ├── App.jsx          # State machine, screen router, real distance alarm engine
-│   │   ├── travel_alarm.css # Pixel-perfect CSS design system matching reference UI
-│   │   ├── index.css        # Responsive base styles
-│   │   ├── components/
-│   │   │   ├── StatusBar.jsx         # Phone status bar (9:41, cellular, WiFi, battery)
-│   │   │   └── BottomNavBar.jsx      # Fixed 4-tab navigation (Home, Trip, Map, Settings)
-│   │   ├── screens/
-│   │   │   ├── SplashScreen.jsx               # Screen 1: Splash & Onboarding
-│   │   │   ├── HomeScreen.jsx                 # Screen 2: Home Dashboard
-│   │   │   ├── SelectDestinationScreen.jsx    # Screen 3 & 4: Select Destination & Setup
-│   │   │   ├── LocationPermissionScreen.jsx   # Screen 5: Location Permission
-│   │   │   ├── ActiveTripScreen.jsx           # Screen 6: Active Trip Tracking
-│   │   │   ├── AlarmAlertScreen.jsx           # Screen 7: Alarm Triggered Screen
-│   │   │   ├── TripSummaryScreen.jsx          # Screen 8: Trip Ongoing / Summary
-│   │   │   ├── PastTripsScreen.jsx            # Screen 9: Past Trips History
-│   │   │   └── SettingsScreen.jsx             # Screen 10: Application Settings
-│   │   ├── hooks/
-│   │   │   └── useLocationPermission.js       # Live geolocation, watch, jitter suppression
-│   │   └── utils/
-│   │       ├── api.js                         # API client, OSRM routing, offline trips storage
-│   │       ├── audioAlarm.js                  # Web Audio API multi-tone synthesized alarm
-│   │       └── distance.test.mjs              # Unit tests for distance & threshold calculations
+│   ├── android/app/src/main/
+│   │   ├── AndroidManifest.xml                  # Location, FGS location, exact alarm, BootReceiver, stopWithTask=false
+│   │   └── java/com/Praveen/Arrivo/
+│   │       ├── MainActivity.java                # Capacitor bridge & runtime plugin registration
+│   │       ├── LocationEnablerPlugin.java       # JS bridge for GPS, graph download/status, offline A*
+│   │       ├── MappedGraphPack.java             # Zero-copy FileChannel.map ARVG/ARVS v2 reader
+│   │       ├── GpsMapMatcher.java               # Mirror GPS map matching & adaptive radius candidate search
+│   │       ├── RoadPathfinder.java              # Mirror multi-candidate A* & exact Dijkstra reference
+│   │       ├── TripRouteManager.java            # Dynamic rerouting & 4-tier priority engine
+│   │       ├── AStarRouter.java                 # Multi-pack LRU cache + cross-region backbone stitching
+│   │       ├── GraphIntegrityVerifier.java      # SHA-256 & ARVG/ARVS v2 header/bounds structural validator
+│   │       ├── GraphDownloadManager.java        # Usable-space check, HTTP Range resume & staged atomic install
+│   │       ├── TripTrackingService.java         # FusedLocation 5s foreground service, AlarmManager snooze, watchdog
+│   │       ├── TripBootReceiver.java            # Reboot & app-update recovery for active trips
+│   │       ├── AlarmPlayer.java                 # Native MediaPlayer audio playback
+│   │       └── AlarmAudioPlugin.java            # Custom tone selection bridge
+│   └── src/
+│       ├── App.jsx                              # Preserved 10-screen UI & state machine (`null`-safe unavailable)
+│       ├── utils/api.js                         # 4-tier routing priority (`offline_astar -> online_osrm -> cached_road -> unavailable`)
+│       ├── hooks/useLocationPermission.js       # Geolocation watch & native tracking bridge
+│       └── utils/distance.test.mjs              # Unit + 4-tier priority + unavailable compliance tests
 └── README.md
 ```
 
@@ -72,105 +147,78 @@ travel-alarm/
 ## 🛠️ Prerequisites
 
 - **Node.js (v18+) & npm**
-- **Python 3.9+**
-- (Optional for Android APK build) **Android Studio & Java JDK 17+**
+- **Python 3.9+** (`fastapi`, `uvicorn`, `numpy`, `osmium`, `pytest`)
+- **Android Studio JBR / JDK 17+** & Android SDK (for APK builds & emulator verification)
 
 ---
 
-## 🚀 Execution Guide
+## 🚀 Build, Run & Test Commands
 
-### 1. Start the FastAPI Backend
+### 1. Build Genuine OSM India Road Graph Packs
 
-```bash
-cd p:\practices\Wakeup\backend
+```powershell
+cd P:\practices\Wakeup\Arraivo\backend
 
-# Install dependencies
-pip install -r requirements.txt
+# Compile regional/backbone packs cleanly (merges manifest.json & metadata.json)
+python -u offline_routing/build_india_graph.py --packs india_backbone south_tn_kl north_east
 
-# Run backend test suite (16 tests)
-python -m pytest test_backend.py -v
-
-# Start FastAPI dev server
-uvicorn main:app --reload --port 8000
+# Optional: compile additional zones (west, north, east, central, south_ka_ap_ts)
+python -u offline_routing/build_india_graph.py --packs west north
 ```
-- API Docs: `http://localhost:8000/docs`
-- Health: `http://localhost:8000/health`
-- Trips API: `http://localhost:8000/trips`
 
----
+### 2. Run Backend, Routing & Cross-Language Verification Suites
 
-### 2. Start the React Frontend
+```powershell
+cd P:\practices\Wakeup\Arraivo\backend
 
-```bash
-cd p:\practices\Wakeup\frontend
+# Backend API + map-matching + rerouting + manifest/Range/unavailable tests (33 tests)
+python -u -m pytest offline_routing/test_map_matching_and_reroute.py test_backend.py -v
 
-# Install dependencies
-npm install
+# Nationwide multi-pack A* vs exact Dijkstra & out-of-coverage tests (13 tests)
+python -u offline_routing/test_astar.py
 
-# Run frontend calculation tests (15 tests)
+# Cross-language Python vs Java binary & A*/Dijkstra equivalence on real packs
+python -u offline_routing/test_cross_language.py offline_routing/dist/india_north_east_roads.bin offline_routing/dist/india_north_east_spatial.bin
+
+# Start FastAPI server (required for first-launch graph download on emulator/device)
+python -m uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
+### 3. Run Frontend Tests, Production Build, Capacitor Sync & Android APK
+
+```powershell
+cd P:\practices\Wakeup\Arraivo\frontend
+
+# Frontend distance, threshold, Google Maps URL & 4-tier priority tests
 npm test
 
-# Build production bundle
+# Vite production build & Capacitor sync (zero UI modifications)
 npm run build
-
-# Start local dev server
-npm run dev
-```
-Open `http://localhost:5173` in your browser.
-
----
-
-### 3. Android Capacitor Build & Sync
-
-Web assets are compiled to `frontend/dist` and synchronized to the Android project:
-
-```bash
-cd p:\practices\Wakeup\frontend
-
-# 1. Build web bundle
-npm run build
-
-# 2. Sync web assets into Android project
 npx cap sync android
 
-# 3. Open in Android Studio
-npx cap open android
+# Android Gradle Debug APK + Unit tests
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+cd P:\practices\Wakeup\Arraivo\frontend\android
+.\gradlew.bat assembleDebug testDebugUnitTest --no-daemon
 ```
 
-In Android Studio:
-1. Connect an Android phone with **USB Debugging** enabled (or start an Android Emulator).
-2. Click **Run 'app'** to install and run the application on your device.
-3. To generate an APK: Click **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
+---
+
+## 🔋 Android Background Location & Permissions
+
+Arraivo uses a `FOREGROUND_SERVICE_LOCATION` service (`TripTrackingService`) with `android:stopWithTask="false"`, exact `AlarmManager` snooze expiration, `TripBootReceiver` recovery (`RECEIVE_BOOT_COMPLETED`), and wake locks:
+
+1. **Location Permission**: Grant `ACCESS_FINE_LOCATION` and `ACCESS_BACKGROUND_LOCATION` (**Allow all the time**).
+2. **Battery Optimization**: Set **Settings > Apps > Arrivo > Battery > Unrestricted** so background GPS tracking is not throttled.
+3. **Exact Alarms & Notifications**: Grant notification (`POST_NOTIFICATIONS`) and exact alarm scheduling (`SCHEDULE_EXACT_ALARM`) on Android 13+.
 
 ---
 
-## 🔋 Android Background Location & Battery Optimization
+## 🧪 Verified Test Summary
 
-On Android devices, manufacturers (Xiaomi, Samsung, OnePlus, Oppo, Vivo) aggressively put background apps to sleep. To ensure the arrival alarm reliably sounds:
-
-1. **Disable Battery Optimization for Arrivo**:
-   - Go to **Settings > Apps > Arrivo > Battery > Unrestricted**.
-2. **Enable Location "Allow all the time"**:
-   - Go to **Settings > Apps > Arrivo > Permissions > Location > Allow all the time**.
-3. **Screen Wake Lock**:
-   - During an active trip, Arrivo automatically requests a Screen Wake Lock via the HTML5 Screen Wake Lock API to prevent the display from locking while in transit.
-
----
-
-## 🧪 Testing Verification Summary
-
-- **Backend Pytest**: 16/16 tests passing (`test_backend.py`)
-  - Haversine spherical distance calculation
-  - Known real-world routes (Chennai Central to Airport, Coimbatore routes)
-  - Road driving distance vs. straight-line fallback
-  - Threshold crossing detection
-  - Coordinate & distance input validation (422 response)
-  - CORS policies for Capacitor Android WebView (`http://localhost`) & web
-  - Full Trip CRUD (`GET /trips`, `POST /trips`, `DELETE /trips/{id}`)
-- **Frontend Calculation Tests**: 15/15 tests passing (`src/utils/distance.test.mjs`)
-  - Same-point distance calculation
-  - Threshold crossing trigger (triggers once, suppresses duplicate triggers)
-  - Custom distance validation (rejects negative, 0, >50, or NaN)
-  - Duration formatting (minutes and hours)
-- **Vite Production Build**: 0 errors, optimized bundle compiled cleanly in 4.98s.
-- **Capacitor Sync**: 0 errors, synced to `android/app/src/main/assets/public`.
+- **Python Backend + Map-Matching Suite (`pytest`)**: **33/33 passed in 30.80s** (`offline_routing/test_map_matching_and_reroute.py` + `test_backend.py`)
+- **Nationwide Multi-Pack A* vs Dijkstra (`offline_routing/test_astar.py`)**: **13/13 passed** across `south_tn_kl`, `india_backbone`, `north_east` (`0.00 km` diff vs Dijkstra reference) + ocean out-of-coverage `unavailable` check
+- **Cross-Language Python vs Java Equivalence (`offline_routing/test_cross_language.py`)**: Identical binary parsing, distances, and `unavailable` behavior across `india_north_east`, `india_backbone`, and `india_south_tn_kl`
+- **JVM Self-Tests**: `GraphIntegrityVerifierSelfTest`, `MapMatchRouteSelfTest`, `MappedGraphPackTest`, and `RoadPathfinderSelfTest` all passed
+- **Frontend Unit & Priority Tests (`npm test`)**: Passed (54 assertions including `offline_astar` priority, `cached_road` fallback, and `unavailable` non-triggering checks)
+- **Android Build & Emulator Verification (`Medium_Phone_API_37.0`)**: `app-debug.apk` built (`12,410,210` bytes), verified first-launch manifest/SHA-256 download (`india_backbone` + `south_tn_kl`), restart persistence, Airplane-mode offline A* trip (`25.29 km`), dynamic off-route rerouting, background/locked-screen alarm notification + `AlarmAlertScreen`, 5-minute snooze suppression, Recent Apps `onTaskRemoved` watchdog recovery, and clean `Stop Trip` shutdown.

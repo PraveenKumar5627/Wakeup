@@ -1,75 +1,71 @@
 package com.Praveen.Arrivo;
 
 import android.content.Context;
-import android.os.StatFs;
 import android.util.Log;
-
+import org.json.JSONArray;
 import org.json.JSONObject;
-
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * GraphDownloadManager
- *
- * Manages first-time and updated automatic background downloads of the India Road Graph package.
- * Implements resumable HTTP downloads, SHA-256 integrity verification, atomic installation,
- * and sufficient storage checks.
+ * Reliable multi-pack manager for downloading, resuming, verifying, upgrading,
+ * and persisting Arraivo's OpenStreetMap road graph binaries in internal storage.
  */
 public class GraphDownloadManager {
-    private static final String TAG = "GraphDownloadManager";
 
+    private static final String TAG = "GraphDownloadManager";
     public static final String GRAPH_DIR_NAME = "offline_graph";
+    public static final String STAGING_DIR_NAME = "offline_graph_staging";
     public static final String MANIFEST_FILE_NAME = "manifest.json";
     public static final String METADATA_FILE_NAME = "metadata.json";
     public static final String ROADS_FILE_NAME = "india_roads.bin";
     public static final String SPATIAL_FILE_NAME = "india_spatial_index.bin";
+    private static final long MIN_STORAGE_HEADROOM_BYTES = 64L * 1024L * 1024L;
+    private static final int MAX_CHUNK_RETRIES = 3;
 
     public interface DownloadListener {
         void onProgress(int progressPercent, long downloadedBytes, long totalBytes);
+
         void onComplete(boolean success, String message);
     }
 
     private static volatile GraphDownloadManager sInstance = null;
 
     private final Context appContext;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean isDownloading = new AtomicBoolean(false);
-
-    private volatile int currentProgressPercent = 0;
-    private volatile long totalPackageBytes = 0;
-    private volatile long downloadedPackageBytes = 0;
-    private volatile String currentVersion = "none";
-    private volatile boolean isGraphReady = false;
+    private volatile boolean isReady = false;
+    private volatile int progressPercent = 0;
+    private volatile String currentVersion = null;
+    private volatile String lastStatusMessage = "Not initialized";
 
     public static synchronized GraphDownloadManager getInstance(Context context) {
-        if (sInstance == null && context != null) {
+        if (sInstance == null) {
             sInstance = new GraphDownloadManager(context.getApplicationContext());
         }
         return sInstance;
     }
 
     private GraphDownloadManager(Context context) {
-        this.appContext = context;
+        this.appContext = context.getApplicationContext();
         checkExistingInstallation();
     }
 
     public boolean isReady() {
-        return isGraphReady && checkExistingInstallation();
+        return isReady;
     }
 
     public boolean isDownloading() {
@@ -77,338 +73,606 @@ public class GraphDownloadManager {
     }
 
     public int getProgressPercent() {
-        return currentProgressPercent;
+        return progressPercent;
     }
 
     public String getCurrentVersion() {
         return currentVersion;
     }
 
+    public String getLastStatusMessage() {
+        return lastStatusMessage;
+    }
+
+    /**
+     * Strictly verify installed manifest, SHA-256 digests, format version (v2),
+     * and binary ARVG/ARVS headers + offsets before marking offline routing ready.
+     */
     public synchronized boolean checkExistingInstallation() {
         File graphDir = new File(appContext.getFilesDir(), GRAPH_DIR_NAME);
-        if (!graphDir.exists()) {
-            isGraphReady = false;
-            return false;
-        }
-
         File manifestFile = new File(graphDir, MANIFEST_FILE_NAME);
-        File roadsFile = new File(graphDir, ROADS_FILE_NAME);
-        File spatialFile = new File(graphDir, SPATIAL_FILE_NAME);
 
-        if (!manifestFile.exists() || !roadsFile.exists() || !spatialFile.exists()) {
-            isGraphReady = false;
-            return false;
-        }
-
-        try {
-            String manifestJson = readFileToString(manifestFile);
-            JSONObject manifest = new JSONObject(manifestJson);
-            currentVersion = manifest.optString("version", "2026.11.1");
-
-            JSONObject filesObj = manifest.getJSONObject("files");
-            for (Iterator<String> it = filesObj.keys(); it.hasNext(); ) {
-                String fname = it.next();
-                JSONObject fMeta = filesObj.getJSONObject(fname);
-                File target = new File(graphDir, fname);
-                if (!target.exists()) {
-                    Log.w(TAG, "Missing package file: " + fname);
-                    isGraphReady = false;
+        if (manifestFile.isFile() && manifestFile.length() > 0) {
+            try {
+                JSONObject manifest = readJsonFile(manifestFile);
+                int fmtVer = manifest.optInt("format_version", 1);
+                if (fmtVer != MappedGraphPack.SUPPORTED_FORMAT_VERSION) {
+                    isReady = false;
+                    currentVersion = null;
+                    lastStatusMessage = "Outdated graph format v" + fmtVer + " requires v" + MappedGraphPack.SUPPORTED_FORMAT_VERSION;
                     return false;
                 }
-                long expSize = fMeta.getLong("size_bytes");
-                if (target.length() != expSize) {
-                    Log.w(TAG, "File size mismatch for " + fname + ": expected " + expSize + ", found " + target.length());
-                    isGraphReady = false;
-                    return false;
+
+                JSONArray packs = manifest.optJSONArray("packs");
+                JSONArray defIdsArr = manifest.optJSONArray("default_pack_ids");
+                Set<String> requiredPackIds = new LinkedHashSet<>();
+                if (defIdsArr != null) {
+                    for (int i = 0; i < defIdsArr.length(); i++) {
+                        requiredPackIds.add(defIdsArr.optString(i, ""));
+                    }
                 }
+
+                int verifiedPacks = 0;
+                if (packs != null && packs.length() > 0) {
+                    for (int i = 0; i < packs.length(); i++) {
+                        JSONObject po = packs.getJSONObject(i);
+                        String pid = po.optString("pack_id", "");
+                        boolean isReq = requiredPackIds.contains(pid) || po.optBoolean("default_download", false);
+                        JSONArray files = po.optJSONArray("files");
+                        if (files == null || files.length() < 2) continue;
+
+                        File rf = null, sf = null;
+                        String rSha = "", sSha = "";
+                        long rSize = 0L, sSize = 0L;
+                        for (int j = 0; j < files.length(); j++) {
+                            JSONObject fo = files.getJSONObject(j);
+                            String role = fo.optString("role", "");
+                            if ("roads".equals(role)) {
+                                rf = new File(graphDir, fo.optString("name", ""));
+                                rSha = fo.optString("sha256", "");
+                                rSize = fo.optLong("size_bytes", 0L);
+                            } else if ("spatial".equals(role)) {
+                                sf = new File(graphDir, fo.optString("name", ""));
+                                sSha = fo.optString("sha256", "");
+                                sSize = fo.optLong("size_bytes", 0L);
+                            }
+                        }
+
+                        boolean presentOnDisk = rf != null && rf.isFile() && sf != null && sf.isFile();
+                        if (!presentOnDisk) {
+                            if (isReq) {
+                                isReady = false;
+                                lastStatusMessage = "Missing required graph pack: " + pid;
+                                return false;
+                            }
+                            continue;
+                        }
+
+                        GraphIntegrityVerifier.VerificationResult vr = GraphIntegrityVerifier.verifyPackFiles(
+                                pid, rf, rSha, rSize, sf, sSha, sSize, true
+                        );
+                        if (!vr.valid) {
+                            Log.w(TAG, "Pack '" + pid + "' failed integrity verification (" + vr.errorCode + "): " + vr.message);
+                            if (isReq) {
+                                isReady = false;
+                                currentVersion = null;
+                                lastStatusMessage = "Corrupt or incomplete pack '" + pid + "': " + vr.errorCode;
+                                return false;
+                            }
+                            // Remove corrupt optional regional pack so it never loads silently
+                            deleteQuietly(rf);
+                            deleteQuietly(sf);
+                        } else {
+                            verifiedPacks++;
+                        }
+                    }
+                } else {
+                    // Legacy manifest without "packs" array
+                    JSONArray files = manifest.optJSONArray("files");
+                    if (files != null && files.length() >= 2) {
+                        File rf = null, sf = null;
+                        String rSha = "", sSha = "";
+                        long rSize = 0L, sSize = 0L;
+                        for (int j = 0; j < files.length(); j++) {
+                            JSONObject fo = files.getJSONObject(j);
+                            String name = fo.optString("name", "");
+                            if (name.contains("roads")) {
+                                rf = new File(graphDir, name);
+                                rSha = fo.optString("sha256", "");
+                                rSize = fo.optLong("size_bytes", 0L);
+                            } else if (name.contains("spatial")) {
+                                sf = new File(graphDir, name);
+                                sSha = fo.optString("sha256", "");
+                                sSize = fo.optLong("size_bytes", 0L);
+                            }
+                        }
+                        GraphIntegrityVerifier.VerificationResult vr = GraphIntegrityVerifier.verifyPackFiles(
+                                "default", rf, rSha, rSize, sf, sSha, sSize, true
+                        );
+                        if (!vr.valid) {
+                            isReady = false;
+                            lastStatusMessage = vr.message;
+                            return false;
+                        }
+                        verifiedPacks = 1;
+                    }
+                }
+
+                if (verifiedPacks > 0) {
+                    currentVersion = manifest.optString("graph_version", "2.0");
+                    progressPercent = 100;
+                    isReady = true;
+                    lastStatusMessage = "Verified " + verifiedPacks + " graph pack(s) (" + currentVersion + ")";
+                    return true;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Manifest/installation check failed: " + e.getMessage());
+                lastStatusMessage = "Verification error: " + e.getMessage();
             }
-
-            isGraphReady = true;
-            Log.i(TAG, "Offline India Road Graph is INSTALLED and READY (Version: " + currentVersion + ")");
-            return true;
-        } catch (Exception e) {
-            Log.w(TAG, "Integrity check failed on installed graph: " + e.getMessage());
-            isGraphReady = false;
-            return false;
         }
+
+        // Clean fallback for standalone single binaries without manifest
+        File legacyRoads = new File(graphDir, ROADS_FILE_NAME);
+        File legacySpatial = new File(graphDir, SPATIAL_FILE_NAME);
+        if (legacyRoads.isFile() && legacySpatial.isFile()) {
+            GraphIntegrityVerifier.VerificationResult vr = GraphIntegrityVerifier.verifyPackFiles(
+                    "default", legacyRoads, "", 0L, legacySpatial, "", 0L, false
+            );
+            if (vr.valid) {
+                currentVersion = "2.0-local";
+                progressPercent = 100;
+                isReady = true;
+                lastStatusMessage = "Verified local graph binary";
+                return true;
+            }
+        }
+
+        isReady = false;
+        currentVersion = null;
+        return false;
     }
 
     public void startDownloadIfNeeded(String backendUrl, DownloadListener listener) {
-        if (checkExistingInstallation()) {
-            if (listener != null) listener.onComplete(true, "Graph already installed and ready");
+        startDownloadPacks(backendUrl, null, false, listener);
+    }
+
+    /**
+     * Download default packs (or specific requested pack IDs for a destination/origin region),
+     * supporting resume via HTTP Range, SHA-256 verification, version upgrades, and atomic install.
+     */
+    public void startDownloadPacks(
+            String backendUrl,
+            List<String> requestedPackIds,
+            boolean forceReverify,
+            DownloadListener listener) {
+        final boolean alreadyValid = checkExistingInstallation();
+        if (alreadyValid && !forceReverify && (requestedPackIds == null || requestedPackIds.isEmpty())) {
+            // Still check in background if remote server offers a newer graph_version,
+            // but fall back cleanly if offline.
+            if (!isDownloading.compareAndSet(false, true)) {
+                return;
+            }
+            new Thread(() -> {
+                try {
+                    String resolvedBase = resolveReachableBaseUrl(backendUrl);
+                    if (resolvedBase == null) {
+                        isDownloading.set(false);
+                        notifyComplete(listener, true, "Offline graph ready locally (" + currentVersion + ")");
+                        return;
+                    }
+                    String remoteManifestStr = httpGetText(resolvedBase + "/api/offline/graph/manifest");
+                    JSONObject remoteManifest = new JSONObject(remoteManifestStr);
+                    String remoteVer = remoteManifest.optString("graph_version", "");
+                    int remoteFmt = remoteManifest.optInt("format_version", 1);
+                    if (remoteFmt == MappedGraphPack.SUPPORTED_FORMAT_VERSION
+                            && !remoteVer.isEmpty()
+                            && remoteVer.equals(currentVersion)) {
+                        isDownloading.set(false);
+                        notifyComplete(listener, true, "Offline graph up to date (" + currentVersion + ")");
+                        return;
+                    }
+                    performStagedDownload(resolvedBase, remoteManifest, null, listener);
+                } catch (Exception e) {
+                    Log.w(TAG, "Background version check skipped while online check failed: " + e.getMessage());
+                    isDownloading.set(false);
+                    notifyComplete(listener, true, "Offline graph ready locally (" + currentVersion + ")");
+                }
+            }, "ArraivoGraphUpdateCheck").start();
             return;
         }
 
-        if (isDownloading.compareAndSet(false, true)) {
-            executor.execute(() -> executeDownload(backendUrl, listener));
-        } else {
-            Log.d(TAG, "Download already in progress");
+        if (!isDownloading.compareAndSet(false, true)) {
+            return;
         }
+
+        progressPercent = 0;
+        new Thread(() -> {
+            try {
+                String resolvedBase = resolveReachableBaseUrl(backendUrl);
+                if (resolvedBase == null) {
+                    isDownloading.set(false);
+                    if (checkExistingInstallation()) {
+                        notifyComplete(listener, true, "Offline graph verified locally");
+                    } else {
+                        lastStatusMessage = "Offline graph server unreachable";
+                        notifyComplete(listener, false, "Could not connect to graph server");
+                    }
+                    return;
+                }
+                String remoteManifestStr = httpGetText(resolvedBase + "/api/offline/graph/manifest");
+                JSONObject remoteManifest = new JSONObject(remoteManifestStr);
+                performStagedDownload(resolvedBase, remoteManifest, requestedPackIds, listener);
+            } catch (Exception e) {
+                Log.e(TAG, "Graph download failed", e);
+                isDownloading.set(false);
+                lastStatusMessage = "Download failed: " + e.getMessage();
+                notifyComplete(listener, false, lastStatusMessage);
+            }
+        }, "ArraivoGraphDownloader").start();
     }
 
-    private void executeDownload(String backendUrl, DownloadListener listener) {
-        currentProgressPercent = 0;
-        downloadedPackageBytes = 0;
-        Log.i(TAG, "Starting automatic offline road graph download. Provided backend: " + backendUrl);
-
+    private void performStagedDownload(
+            String baseUrl,
+            JSONObject manifest,
+            List<String> requestedPackIds,
+            DownloadListener listener) {
         try {
-            // 1. Build list of candidate URLs (prefer backendUrl, then emulator host 10.0.2.2, then localhost)
-            List<String> candidateUrls = new ArrayList<>();
-            if (backendUrl != null && !backendUrl.trim().isEmpty() && !backendUrl.contains("localhost") && !backendUrl.contains("127.0.0.1")) {
-                candidateUrls.add(backendUrl.replaceAll("/+$", ""));
-            }
-            candidateUrls.add("http://10.0.2.2:8000");
-            candidateUrls.add("http://localhost:8000");
-            if (backendUrl != null && !candidateUrls.contains(backendUrl.replaceAll("/+$", ""))) {
-                candidateUrls.add(backendUrl.replaceAll("/+$", ""));
-            }
-
-            String activeBaseUrl = null;
-            String manifestStr = null;
-            JSONObject manifest = null;
-
-            // 2. Discover responsive backend and fetch manifest.json
-            for (String candidate : candidateUrls) {
-                try {
-                    String manifestUrl = candidate + "/api/offline/graph/manifest.json";
-                    Log.d(TAG, "Checking candidate backend: " + manifestUrl);
-                    String testStr = downloadStringSingle(manifestUrl, 3000);
-                    if (testStr != null && testStr.contains("files")) {
-                        manifest = new JSONObject(testStr);
-                        manifestStr = testStr;
-                        activeBaseUrl = candidate;
-                        Log.i(TAG, "Connected to offline road graph backend: " + activeBaseUrl);
-                        break;
-                    }
-                } catch (Exception e) {
-                    Log.d(TAG, "Candidate " + candidate + " not reachable: " + e.getMessage());
-                }
-            }
-
-            if (activeBaseUrl == null || manifest == null) {
-                throw new Exception("Unable to reach offline road graph server at any candidate endpoint");
-            }
-
-            currentVersion = manifest.optString("version", "2026.11.1");
-            totalPackageBytes = manifest.optLong("total_package_size_bytes", 1024 * 1024);
-
-            // 3. Storage check: require at least 50 MB free space
-            StatFs stat = new StatFs(appContext.getFilesDir().getPath());
-            long availableBytes = stat.getAvailableBytes();
-            if (availableBytes < totalPackageBytes + (50 * 1024 * 1024)) {
-                throw new Exception("Insufficient storage space for offline road graph");
+            int remoteFmt = manifest.optInt("format_version", 1);
+            if (remoteFmt != MappedGraphPack.SUPPORTED_FORMAT_VERSION) {
+                throw new IOException("Incompatible remote graph format v" + remoteFmt);
             }
 
             File targetDir = new File(appContext.getFilesDir(), GRAPH_DIR_NAME);
+            File stagingDir = new File(appContext.getFilesDir(), STAGING_DIR_NAME);
             if (!targetDir.exists()) targetDir.mkdirs();
-
-            File stagingDir = new File(appContext.getFilesDir(), "offline_graph_staging");
             if (!stagingDir.exists()) stagingDir.mkdirs();
 
-            JSONObject filesObj = manifest.getJSONObject("files");
-
-            // 4. Download and verify each file into staging directory
-            for (Iterator<String> it = filesObj.keys(); it.hasNext(); ) {
-                String fname = it.next();
-                JSONObject fMeta = filesObj.getJSONObject(fname);
-                long expSize = fMeta.getLong("size_bytes");
-                String expSha = fMeta.getString("sha256");
-
-                String fileUrl = activeBaseUrl + "/api/offline/graph/" + fname;
-                File stagedFile = new File(stagingDir, fname);
-
-                downloadFileResumable(fileUrl, stagedFile, expSize, listener);
-
-                // Verify SHA-256 Checksum
-                String calcSha = computeSha256(stagedFile);
-                if (!expSha.equalsIgnoreCase(calcSha)) {
-                    stagedFile.delete();
-                    throw new Exception("Checksum mismatch for " + fname + " (expected: " + expSha + ", got: " + calcSha + ")");
-                }
-                Log.i(TAG, "Verified checksum for " + fname + ": " + calcSha);
+            List<JSONObject> selectedPacks = selectTargetPacks(manifest, requestedPackIds);
+            if (selectedPacks.isEmpty()) {
+                throw new IOException("No downloadable graph packs found in manifest");
             }
 
-            // Also write manifest.json into staging
-            File stagedManifest = new File(stagingDir, MANIFEST_FILE_NAME);
-            try (FileOutputStream fos = new FileOutputStream(stagedManifest)) {
-                fos.write(manifestStr.getBytes(StandardCharsets.UTF_8));
-            }
-
-            // 5. Atomic Installation: move from staging into targetDir
-            for (Iterator<String> it = filesObj.keys(); it.hasNext(); ) {
-                String fname = it.next();
-                File staged = new File(stagingDir, fname);
-                File dest = new File(targetDir, fname);
-                if (dest.exists()) dest.delete();
-                if (!staged.renameTo(dest)) {
-                    // Fallback to copy if rename across mount fails
-                    copyFile(staged, dest);
-                    staged.delete();
-                }
-            }
-            File destManifest = new File(targetDir, MANIFEST_FILE_NAME);
-            if (destManifest.exists()) destManifest.delete();
-            stagedManifest.renameTo(destManifest);
-
-            // Clean staging
-            stagingDir.delete();
-
-            // 6. Reload local A* router instance
-            AStarRouter.reloadInstance(appContext);
-            isGraphReady = true;
-            isDownloading.set(false);
-            currentProgressPercent = 100;
-
-            Log.i(TAG, "=== Offline India Road Graph Download and Atomic Installation COMPLETE ===");
-            if (listener != null) listener.onComplete(true, "Graph installed and ready");
-
-        } catch (Exception e) {
-            isDownloading.set(false);
-            Log.e(TAG, "Offline graph download failed: " + e.getMessage(), e);
-            if (listener != null) listener.onComplete(false, e.getMessage());
-        }
-    }
-
-    private void downloadFileResumable(String urlStr, File destFile, long expectedSize, DownloadListener listener) throws Exception {
-        long existingLen = destFile.exists() ? destFile.length() : 0;
-        if (existingLen == expectedSize && expectedSize > 0) {
-            downloadedPackageBytes += expectedSize;
-            return;
-        }
-
-        File partFile = new File(destFile.getAbsolutePath() + ".tmp");
-        long startByte = partFile.exists() ? partFile.length() : 0;
-
-        URL url = new URL(urlStr);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(12000);
-
-        if (startByte > 0) {
-            conn.setRequestProperty("Range", "bytes=" + startByte + "-");
-        }
-
-        int respCode = conn.getResponseCode();
-        boolean isPartial = (respCode == HttpURLConnection.HTTP_PARTIAL);
-        if (respCode != HttpURLConnection.HTTP_OK && !isPartial) {
-            throw new Exception("HTTP error " + respCode + " downloading " + urlStr);
-        }
-
-        boolean append = isPartial && startByte > 0;
-        if (!append && partFile.exists()) {
-            partFile.delete();
-            startByte = 0;
-        }
-
-        try (InputStream in = conn.getInputStream();
-             FileOutputStream out = new FileOutputStream(partFile, append)) {
-            byte[] buf = new byte[8192];
-            int read;
-            long fileDownloaded = startByte;
-            while ((read = in.read(buf)) != -1) {
-                out.write(buf, 0, read);
-                fileDownloaded += read;
-                downloadedPackageBytes += read;
-
-                if (totalPackageBytes > 0) {
-                    currentProgressPercent = (int) Math.min(100, (downloadedPackageBytes * 100) / totalPackageBytes);
-                    if (listener != null) {
-                        listener.onProgress(currentProgressPercent, downloadedPackageBytes, totalPackageBytes);
+            // Compute required disk space for files that actually need download
+            long totalWorkBytes = 0L;
+            List<JSONObject> filesToFetch = new ArrayList<>();
+            for (JSONObject po : selectedPacks) {
+                JSONArray files = po.optJSONArray("files");
+                if (files == null) continue;
+                for (int j = 0; j < files.length(); j++) {
+                    JSONObject fo = files.getJSONObject(j);
+                    String name = fo.optString("name", "");
+                    long sz = fo.optLong("size_bytes", 0L);
+                    String sha = fo.optString("sha256", "");
+                    File installed = new File(targetDir, name);
+                    boolean alreadyExact = installed.isFile() && installed.length() == sz
+                            && !sha.isEmpty() && sha.equalsIgnoreCase(GraphIntegrityVerifier.computeSha256Hex(installed));
+                    if (!alreadyExact) {
+                        filesToFetch.add(fo);
+                        totalWorkBytes += Math.max(0L, sz);
                     }
                 }
             }
-        }
 
-        if (partFile.length() != expectedSize && expectedSize > 0) {
-            throw new Exception("Downloaded file size mismatch: expected " + expectedSize + ", got " + partFile.length());
-        }
-
-        if (destFile.exists()) destFile.delete();
-        if (!partFile.renameTo(destFile)) {
-            copyFile(partFile, destFile);
-            partFile.delete();
-        }
-    }
-
-    private String downloadStringSingle(String urlStr, int timeoutMs) throws Exception {
-        URL url = new URL(urlStr);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(timeoutMs);
-        conn.setReadTimeout(timeoutMs);
-        int code = conn.getResponseCode();
-        if (code == 200) {
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = r.readLine()) != null) sb.append(line);
-                return sb.toString();
+            long usableBytes = targetDir.getUsableSpace();
+            if (usableBytes > 0 && totalWorkBytes + MIN_STORAGE_HEADROOM_BYTES > usableBytes) {
+                throw new IOException(String.format(
+                        Locale.US,
+                        "Insufficient disk space: need %.1f MB + 64 MB headroom, available %.1f MB",
+                        totalWorkBytes / (1024.0 * 1024.0),
+                        usableBytes / (1024.0 * 1024.0)
+                ));
             }
-        }
-        throw new Exception("HTTP " + code + " from " + urlStr);
-    }
 
-    private String downloadStringWithRetry(String urlStr) throws Exception {
-        int attempts = 0;
-        while (attempts < 3) {
-            attempts++;
+            long completedSoFar = 0L;
+            for (JSONObject fo : filesToFetch) {
+                String name = fo.optString("name", "");
+                String urlPath = fo.optString("url", "/api/offline/graph/" + name);
+                long expectedSize = fo.optLong("size_bytes", 0L);
+                String expectedSha = fo.optString("sha256", "");
+                String fullUrl = urlPath.startsWith("http") ? urlPath : (baseUrl + urlPath);
+
+                File partFile = new File(stagingDir, name + ".part");
+                File stagedFile = new File(stagingDir, name);
+
+                final long baseCompleted = completedSoFar;
+                final long grandTotal = Math.max(1L, totalWorkBytes);
+                downloadWithResume(fullUrl, partFile, expectedSize, (fileDone, _fTotal) -> {
+                    long overall = Math.min(grandTotal, baseCompleted + fileDone);
+                    int pct = (int) Math.min(99L, (overall * 100L) / grandTotal);
+                    progressPercent = pct;
+                    notifyProgress(listener, pct, overall, grandTotal);
+                });
+
+                if (expectedSize > 0 && partFile.length() != expectedSize) {
+                    throw new IOException("Downloaded size mismatch for " + name + ": " + partFile.length() + " != " + expectedSize);
+                }
+                if (!expectedSha.isEmpty()) {
+                    String actualSha = GraphIntegrityVerifier.computeSha256Hex(partFile);
+                    if (!actualSha.equalsIgnoreCase(expectedSha)) {
+                        deleteQuietly(partFile);
+                        throw new IOException("SHA-256 checksum mismatch for " + name);
+                    }
+                }
+                if (stagedFile.exists()) deleteQuietly(stagedFile);
+                if (!partFile.renameTo(stagedFile)) {
+                    throw new IOException("Failed promoting staged file " + name);
+                }
+                completedSoFar += expectedSize;
+            }
+
+            // Validate every pack structurally BEFORE atomic move into production offline_graph
+            for (JSONObject po : selectedPacks) {
+                String pid = po.optString("pack_id", "");
+                JSONArray files = po.optJSONArray("files");
+                if (files == null || files.length() < 2) continue;
+                File rf = null, sf = null;
+                String rSha = "", sSha = "";
+                long rSz = 0L, sSz = 0L;
+                for (int j = 0; j < files.length(); j++) {
+                    JSONObject fo = files.getJSONObject(j);
+                    String name = fo.optString("name", "");
+                    File fCandidate = new File(stagingDir, name);
+                    if (!fCandidate.isFile()) fCandidate = new File(targetDir, name);
+                    if ("roads".equals(fo.optString("role", ""))) {
+                        rf = fCandidate;
+                        rSha = fo.optString("sha256", "");
+                        rSz = fo.optLong("size_bytes", 0L);
+                    } else if ("spatial".equals(fo.optString("role", ""))) {
+                        sf = fCandidate;
+                        sSha = fo.optString("sha256", "");
+                        sSz = fo.optLong("size_bytes", 0L);
+                    }
+                }
+                GraphIntegrityVerifier.VerificationResult vr = GraphIntegrityVerifier.verifyPackFiles(
+                        pid, rf, rSha, rSz, sf, sSha, sSz, true
+                );
+                if (!vr.valid) {
+                    throw new IOException("Staged pack '" + pid + "' invalid (" + vr.errorCode + "): " + vr.message);
+                }
+            }
+
+            // Move staged binaries atomically
+            for (JSONObject fo : filesToFetch) {
+                String name = fo.optString("name", "");
+                File src = new File(stagingDir, name);
+                File dst = new File(targetDir, name);
+                if (src.isFile()) {
+                    if (dst.exists()) deleteQuietly(dst);
+                    if (!src.renameTo(dst)) {
+                        copyFile(src, dst);
+                        deleteQuietly(src);
+                    }
+                }
+            }
+
+            // Also fetch metadata.json (best-effort) and write manifest.json last
             try {
-                URL url = new URL(urlStr);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                if (conn.getResponseCode() == 200) {
-                    try (BufferedReader r = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                        StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = r.readLine()) != null) sb.append(line);
-                        return sb.toString();
-                    }
-                }
-            } catch (Exception e) {
-                if (attempts >= 3) throw e;
-                Thread.sleep(500);
+                String metaText = httpGetText(baseUrl + "/api/offline/graph/metadata");
+                writeTextFile(new File(targetDir, METADATA_FILE_NAME), metaText);
+            } catch (Exception ignored) {}
+            writeTextFile(new File(targetDir, MANIFEST_FILE_NAME), manifest.toString(2));
+
+            isDownloading.set(false);
+            if (!checkExistingInstallation()) {
+                throw new IOException("Post-install verification failed: " + lastStatusMessage);
+            }
+            AStarRouter.reloadInstance(appContext);
+            progressPercent = 100;
+            notifyProgress(listener, 100, totalWorkBytes, totalWorkBytes);
+            notifyComplete(listener, true, "Offline graph packs installed and verified (" + currentVersion + ")");
+        } catch (Exception e) {
+            Log.e(TAG, "Staged download failed", e);
+            isDownloading.set(false);
+            lastStatusMessage = e.getMessage();
+            checkExistingInstallation();
+            notifyComplete(listener, false, "Graph download failed: " + e.getMessage());
+        }
+    }
+
+    private List<JSONObject> selectTargetPacks(JSONObject manifest, List<String> requestedPackIds) throws Exception {
+        List<JSONObject> out = new ArrayList<>();
+        JSONArray packs = manifest.optJSONArray("packs");
+        if (packs == null) return out;
+
+        Set<String> targetIds = new LinkedHashSet<>();
+        if (requestedPackIds != null && !requestedPackIds.isEmpty()) {
+            targetIds.addAll(requestedPackIds);
+        } else {
+            JSONArray defs = manifest.optJSONArray("default_pack_ids");
+            if (defs != null) {
+                for (int i = 0; i < defs.length(); i++) targetIds.add(defs.optString(i, ""));
             }
         }
-        throw new Exception("Failed to fetch: " + urlStr);
+
+        for (int i = 0; i < packs.length(); i++) {
+            JSONObject po = packs.getJSONObject(i);
+            String pid = po.optString("pack_id", "");
+            if (targetIds.isEmpty() ? po.optBoolean("default_download", false) : targetIds.contains(pid)) {
+                out.add(po);
+            }
+        }
+        if (out.isEmpty() && packs.length() > 0) {
+            out.add(packs.getJSONObject(0));
+        }
+        return out;
+    }
+
+    private interface ChunkProgress {
+        void onBytes(long done, long total);
+    }
+
+    private void downloadWithResume(String urlStr, File partFile, long expectedTotalBytes, ChunkProgress cb) throws IOException {
+        IOException lastErr = null;
+        for (int attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                long existing = partFile.isFile() ? partFile.length() : 0L;
+                if (expectedTotalBytes > 0 && existing > expectedTotalBytes) {
+                    deleteQuietly(partFile);
+                    existing = 0L;
+                }
+                if (expectedTotalBytes > 0 && existing == expectedTotalBytes) {
+                    cb.onBytes(existing, expectedTotalBytes);
+                    return;
+                }
+
+                URL url = new URL(urlStr);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("User-Agent", "ArraivoAndroid/2.0");
+                boolean appending = false;
+                if (existing > 0) {
+                    conn.setRequestProperty("Range", "bytes=" + existing + "-");
+                }
+                int code = conn.getResponseCode();
+                if (existing > 0 && code == HttpURLConnection.HTTP_PARTIAL) {
+                    appending = true;
+                } else if (code == HttpURLConnection.HTTP_OK) {
+                    existing = 0L;
+                    appending = false;
+                } else if (code == 416 && expectedTotalBytes > 0 && existing == expectedTotalBytes) {
+                    cb.onBytes(existing, expectedTotalBytes);
+                    return;
+                } else {
+                    throw new IOException("HTTP " + code + " fetching " + urlStr);
+                }
+
+                long done = existing;
+                long total = expectedTotalBytes > 0 ? expectedTotalBytes : Math.max(1L, done + conn.getContentLengthLong());
+                byte[] buf = new byte[65536];
+                long lastNotify = 0L;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream fos = new FileOutputStream(partFile, appending)) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                        done += n;
+                        if (done - lastNotify >= 262144 || done >= total) {
+                            lastNotify = done;
+                            cb.onBytes(done, total);
+                        }
+                    }
+                    fos.getFD().sync();
+                }
+                return;
+            } catch (IOException e) {
+                lastErr = e;
+                Log.w(TAG, "Download attempt " + attempt + " failed for " + urlStr + ": " + e.getMessage());
+                if (attempt < MAX_CHUNK_RETRIES) {
+                    try { Thread.sleep(1000L * attempt); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException("Interrupted"); }
+                }
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("Failed downloading " + urlStr);
+    }
+
+    private String resolveReachableBaseUrl(String preferredBaseUrl) {
+        List<String> candidates = new ArrayList<>();
+        if (preferredBaseUrl != null && !preferredBaseUrl.trim().isEmpty()) {
+            candidates.add(stripTrailingSlash(preferredBaseUrl.trim()));
+        }
+        candidates.add("http://10.0.2.2:8000");
+        candidates.add("http://127.0.0.1:8000");
+
+        for (String base : candidates) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(base + "/api/offline/graph/manifest").openConnection();
+                conn.setRequestMethod("HEAD");
+                conn.setConnectTimeout(4000);
+                conn.setReadTimeout(4000);
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 400) {
+                    return base;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
+    private static String stripTrailingSlash(String s) {
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private static String httpGetText(String urlStr) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", "ArraivoAndroid/2.0");
+        try {
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new IOException("HTTP " + code + " from " + urlStr);
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            try (InputStream in = conn.getInputStream()) {
+                int n;
+                while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
+            }
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static JSONObject readJsonFile(File file) throws Exception {
+        byte[] bytes;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            bytes = new byte[(int) file.length()];
+            int off = 0;
+            while (off < bytes.length) {
+                int n = fis.read(bytes, off, bytes.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+        }
+        return new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+    }
+
+    private static void writeTextFile(File file, String content) throws IOException {
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.getFD().sync();
+        }
+        if (file.exists()) deleteQuietly(file);
+        if (!tmp.renameTo(file)) throw new IOException("Failed committing " + file.getName());
+    }
+
+    private static void copyFile(File src, File dst) throws IOException {
+        byte[] buf = new byte[65536];
+        try (FileInputStream fis = new FileInputStream(src); FileOutputStream fos = new FileOutputStream(dst)) {
+            int n;
+            while ((n = fis.read(buf)) != -1) fos.write(buf, 0, n);
+            fos.getFD().sync();
+        }
+    }
+
+    private static void deleteQuietly(File f) {
+        if (f != null && f.exists()) f.delete();
+    }
+
+    private static void notifyProgress(DownloadListener listener, int pct, long done, long total) {
+        if (listener != null) {
+            try { listener.onProgress(pct, done, total); } catch (Exception ignored) {}
+        }
+    }
+
+    private static void notifyComplete(DownloadListener listener, boolean success, String msg) {
+        if (listener != null) {
+            try { listener.onComplete(success, msg); } catch (Exception ignored) {}
+        }
     }
 
     public static String computeSha256(File file) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        try (FileInputStream fis = new FileInputStream(file)) {
-            byte[] buf = new byte[16384];
-            int r;
-            while ((r = fis.read(buf)) != -1) {
-                md.update(buf, 0, r);
-            }
-        }
-        byte[] digest = md.digest();
-        StringBuilder sb = new StringBuilder();
-        for (byte b : digest) {
-            sb.append(String.format("%02x", b));
-        }
-        return sb.toString();
-    }
-
-    private static String readFileToString(File file) throws Exception {
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
-            return sb.toString();
-        }
-    }
-
-    private static void copyFile(File src, File dst) throws Exception {
-        try (FileInputStream in = new FileInputStream(src);
-             FileOutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[8192];
-            int len;
-            while ((len = in.read(buf)) > 0) {
-                out.write(buf, 0, len);
-            }
-        }
+        return GraphIntegrityVerifier.computeSha256Hex(file);
     }
 }

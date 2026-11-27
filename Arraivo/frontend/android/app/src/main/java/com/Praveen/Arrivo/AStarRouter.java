@@ -2,42 +2,32 @@ package com.Praveen.Arrivo;
 
 import android.content.Context;
 import android.util.Log;
-
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
-import java.util.Set;
 
 /**
- * AStarRouter
+ * Multi-pack zero-copy Android A* Road Router over verified ARVG v2 & ARVS v2 binaries.
  *
- * High-performance native Android A* shortest-path routing engine.
- * Reads memory-mapped or buffered binary files:
- * - india_roads.bin (Nodes, CSR Directed Edges, Intermediate Polyline Geometries)
- * - india_spatial_index.bin (2D Uniform Grid Spatial Index)
- *
- * Features:
- * - Admissible Haversine distance heuristic: f(n) = g(n) + h(n)
- * - Sub-millisecond coordinate snapping to nearest road segment
- * - Directed graph traversal respecting one-way directions
- * - Exact sum-of-edges road distance calculation
- * - Fully offline operation with zero external dependencies
+ * Uses MappedGraphPack (FileChannel.map), GpsMapMatcher, and RoadPathfinder to support:
+ *  - Dynamic regional + India National Backbone loading with LRU bound (low memory footprint)
+ *  - Cross-region stitching via shared OSM highway junctions
+ *  - Exact header/version validation, safe resource release, and explicit "unavailable" reporting
  */
-public class AStarRouter {
-    private static final String TAG = "AStarRouter";
+public class AStarRouter implements Closeable {
 
-    private static final byte[] ROADS_MAGIC = new byte[]{'A', 'R', 'V', 'G'};
-    private static final byte[] SPATIAL_MAGIC = new byte[]{'A', 'R', 'V', 'S'};
+    private static final String TAG = "AStarRouter";
+    private static final int MAX_OPEN_REGIONAL_PACKS = 2;
 
     public static class SnapResult {
         public final int edgeId;
@@ -50,13 +40,13 @@ public class AStarRouter {
         public final double projToVDistMeters;
         public final double edgeLengthMeters;
         public final int oneway;
-        public final double[][] shapeCoords; // [[lat, lng], ...]
+        public final double[][] shapeCoords;
 
         public SnapResult(
-            int edgeId, int uIdx, int vIdx, double projLat, double projLng,
-            double distToProjMeters, double uToProjDistMeters, double projToVDistMeters,
-            double edgeLengthMeters, int oneway, double[][] shapeCoords
-        ) {
+                int edgeId, int uIdx, int vIdx,
+                double projLat, double projLng, double distToProjMeters,
+                double uToProjDistMeters, double projToVDistMeters, double edgeLengthMeters,
+                int oneway, double[][] shapeCoords) {
             this.edgeId = edgeId;
             this.uIdx = uIdx;
             this.vIdx = vIdx;
@@ -83,11 +73,54 @@ public class AStarRouter {
         public final double calculationTimeMs;
         public final String message;
 
+        // Extended v2 metadata
+        public final String routeSource;
+        public final String packId;
+        public final int[] edgeIds;
+        public final double matchedStartLat;
+        public final double matchedStartLng;
+        public final double matchedDestLat;
+        public final double matchedDestLng;
+        public final String errorReason;
+
         public RouteResult(
-            boolean success, double distanceKm, double durationMin, String durationText,
-            String routeType, double[][] coordinates, double[] cumulativeRemainingKm,
-            int edgeCount, double calculationTimeMs, String message
-        ) {
+                boolean success,
+                double distanceKm,
+                double durationMin,
+                String durationText,
+                String routeType,
+                double[][] coordinates,
+                double[] cumulativeRemainingKm,
+                int edgeCount,
+                double calculationTimeMs,
+                String message) {
+            this(success, distanceKm, durationMin, durationText, routeType, coordinates,
+                    cumulativeRemainingKm, edgeCount, calculationTimeMs, message,
+                    success ? TripRouteManager.RouteSource.OFFLINE_ASTAR.sourceKey
+                            : TripRouteManager.RouteSource.UNAVAILABLE.sourceKey,
+                    "", null, Double.NaN, Double.NaN, Double.NaN, Double.NaN,
+                    success ? "" : (message == null ? "unavailable" : message));
+        }
+
+        public RouteResult(
+                boolean success,
+                double distanceKm,
+                double durationMin,
+                String durationText,
+                String routeType,
+                double[][] coordinates,
+                double[] cumulativeRemainingKm,
+                int edgeCount,
+                double calculationTimeMs,
+                String message,
+                String routeSource,
+                String packId,
+                int[] edgeIds,
+                double matchedStartLat,
+                double matchedStartLng,
+                double matchedDestLat,
+                double matchedDestLng,
+                String errorReason) {
             this.success = success;
             this.distanceKm = distanceKm;
             this.durationMin = durationMin;
@@ -98,547 +131,578 @@ public class AStarRouter {
             this.edgeCount = edgeCount;
             this.calculationTimeMs = calculationTimeMs;
             this.message = message;
+            this.routeSource = routeSource;
+            this.packId = packId;
+            this.edgeIds = edgeIds;
+            this.matchedStartLat = matchedStartLat;
+            this.matchedStartLng = matchedStartLng;
+            this.matchedDestLat = matchedDestLat;
+            this.matchedDestLng = matchedDestLng;
+            this.errorReason = errorReason == null ? "" : errorReason;
         }
     }
 
-    private static class PQNode {
-        final double f;
-        final double g;
-        final int u;
-        final int inEdge;
+    private static final class PackDescriptor {
+        final String packId;
+        final boolean isBackbone;
+        final double minLat, minLng, maxLat, maxLng;
+        final File roadsFile;
+        final File spatialFile;
 
-        PQNode(double f, double g, int u, int inEdge) {
-            this.f = f;
-            this.g = g;
-            this.u = u;
-            this.inEdge = inEdge;
+        PackDescriptor(
+                String packId, boolean isBackbone,
+                double minLat, double minLng, double maxLat, double maxLng,
+                File roadsFile, File spatialFile) {
+            this.packId = packId;
+            this.isBackbone = isBackbone;
+            this.minLat = minLat;
+            this.minLng = minLng;
+            this.maxLat = maxLat;
+            this.maxLng = maxLng;
+            this.roadsFile = roadsFile;
+            this.spatialFile = spatialFile;
+        }
+
+        boolean coversPoint(double lat, double lng) {
+            return lat >= (minLat - 0.05) && lat <= (maxLat + 0.05)
+                    && lng >= (minLng - 0.05) && lng <= (maxLng + 0.05);
+        }
+
+        double bboxArea() {
+            return Math.max(0.01, (maxLat - minLat) * (maxLng - minLng));
         }
     }
-
-    private int numNodes = 0;
-    private int numEdges = 0;
-    private int numGeom = 0;
-
-    private long[] nodeOsmIds;
-    private float[] nodeLats;
-    private float[] nodeLngs;
-    private int[] firstEdgeOffsets;
-
-    private int[] edgeUIdx;
-    private int[] edgeTargetIdx;
-    private float[] edgeLengthMeters;
-    private byte[] edgeHwType;
-    private byte[] edgeOneway;
-    private byte[] edgeMaxSpeed;
-    private int[] edgeGeomOffset;
-    private short[] edgeGeomLength;
-
-    private float[] geomLats;
-    private float[] geomLngs;
-
-    private float spatialMinLat = 0f;
-    private float spatialMinLng = 0f;
-    private float spatialMaxLat = 0f;
-    private float spatialMaxLng = 0f;
-    private float spatialCellSize = 0.1f;
-    private int spatialRows = 0;
-    private int spatialCols = 0;
-    private int[] cellOffsets;
-    private int[] cellEntries;
-
-    private boolean isLoaded = false;
 
     private static volatile AStarRouter sInstance = null;
 
+    private final List<PackDescriptor> descriptors = new ArrayList<>();
+    private final Map<String, MappedGraphPack> openRegional = new LinkedHashMap<>(4, 0.75f, true);
+    private MappedGraphPack backbonePack = null;
+    private String backbonePackId = null;
+    private final GpsMapMatcher matcher = new GpsMapMatcher();
+    private volatile boolean closed = false;
+
     public static synchronized AStarRouter getInstance(Context context) {
         if (sInstance == null && context != null) {
-            File offlineDir = new File(context.getFilesDir(), "offline_graph");
-            File roadsFile = new File(offlineDir, "india_roads.bin");
-            File spatialFile = new File(offlineDir, "india_spatial_index.bin");
-            if (roadsFile.exists() && spatialFile.exists()) {
-                try {
-                    sInstance = new AStarRouter(roadsFile.getAbsolutePath(), spatialFile.getAbsolutePath());
-                } catch (Exception e) {
-                    Log.w(TAG, "Failed to load AStarRouter singleton: " + e.getMessage());
-                }
-            }
+            reloadInstance(context);
         }
         return sInstance;
     }
 
     public static synchronized void reloadInstance(Context context) {
-        sInstance = null;
-        getInstance(context);
+        if (context == null) return;
+        AStarRouter prev = sInstance;
+        File dir = new File(context.getFilesDir(), GraphDownloadManager.GRAPH_DIR_NAME);
+        try {
+            sInstance = new AStarRouter(dir);
+            if (prev != null && prev != sInstance) {
+                prev.close();
+            }
+            Log.i(TAG, "AStarRouter reloaded: loaded=" + sInstance.isLoaded()
+                    + ", packs=" + sInstance.getLoadedPackIds());
+        } catch (Exception e) {
+            Log.w(TAG, "AStarRouter reload skipped/failed: " + e.getMessage());
+            sInstance = null;
+            if (prev != null) prev.close();
+        }
+    }
+
+    public AStarRouter(File graphDir) throws IOException {
+        if (graphDir == null || !graphDir.isDirectory()) {
+            throw new IOException("Graph directory missing");
+        }
+        File manifest = new File(graphDir, GraphDownloadManager.MANIFEST_FILE_NAME);
+        if (manifest.isFile()) {
+            loadFromManifest(graphDir, manifest);
+        }
+        if (descriptors.isEmpty()) {
+            File legacyRoads = new File(graphDir, GraphDownloadManager.ROADS_FILE_NAME);
+            File legacySpatial = new File(graphDir, GraphDownloadManager.SPATIAL_FILE_NAME);
+            if (legacyRoads.isFile() && legacySpatial.isFile()) {
+                MappedGraphPack pack = MappedGraphPack.open("default", legacyRoads, legacySpatial);
+                PackDescriptor desc = new PackDescriptor(
+                        "default", pack.isClosed(),
+                        pack.minLat, pack.minLng, pack.maxLat, pack.maxLng,
+                        legacyRoads, legacySpatial
+                );
+                descriptors.add(desc);
+                if (pack.version == MappedGraphPack.SUPPORTED_FORMAT_VERSION) {
+                    openRegional.put("default", pack);
+                }
+            }
+        }
+        if (descriptors.isEmpty()) {
+            throw new IOException("No valid offline graph packs installed in " + graphDir.getAbsolutePath());
+        }
     }
 
     public AStarRouter(String roadsBinPath, String spatialBinPath) throws Exception {
-        loadBinaries(roadsBinPath, spatialBinPath);
-    }
-
-    public boolean isLoaded() {
-        return isLoaded;
-    }
-
-    private void loadBinaries(String roadsBinPath, String spatialBinPath) throws Exception {
-        long t0 = System.currentTimeMillis();
-
-        // 1. Load india_roads.bin
-        File roadsFile = new File(roadsBinPath);
-        if (!roadsFile.exists()) {
-            throw new Exception("Roads binary not found at: " + roadsBinPath);
+        File rf = new File(roadsBinPath);
+        File sf = new File(spatialBinPath);
+        MappedGraphPack pack = MappedGraphPack.open("single", rf, sf);
+        PackDescriptor desc = new PackDescriptor(
+                "single", (pack.flags & 8) != 0,
+                pack.minLat, pack.minLng, pack.maxLat, pack.maxLng,
+                rf, sf
+        );
+        descriptors.add(desc);
+        if (desc.isBackbone) {
+            this.backbonePack = pack;
+            this.backbonePackId = "single";
+        } else {
+            this.openRegional.put("single", pack);
         }
+    }
 
-        try (FileInputStream fis = new FileInputStream(roadsFile);
-             FileChannel channel = fis.getChannel()) {
-            ByteBuffer bb = ByteBuffer.allocateDirect((int) roadsFile.length());
-            channel.read(bb);
-            bb.flip();
-            bb.order(ByteOrder.LITTLE_ENDIAN);
-
-            byte[] magic = new byte[4];
-            bb.get(magic);
-            if (!Arrays.equals(magic, ROADS_MAGIC)) {
-                throw new Exception("Invalid ROADS_MAGIC");
-            }
-
-            int version = bb.getInt();
-            int flags = bb.getInt();
-            numNodes = bb.getInt();
-            numEdges = bb.getInt();
-            numGeom = bb.getInt();
-
-            float minLat = bb.getFloat();
-            float minLng = bb.getFloat();
-            float maxLat = bb.getFloat();
-            float maxLng = bb.getFloat();
-
-            // Skip 24 bytes reserved
-            bb.position(bb.position() + 24);
-
-            // Read Nodes (numNodes * 16 bytes: long osmId, float lat, float lng)
-            nodeOsmIds = new long[numNodes];
-            nodeLats = new float[numNodes];
-            nodeLngs = new float[numNodes];
-            for (int i = 0; i < numNodes; i++) {
-                nodeOsmIds[i] = bb.getLong();
-                nodeLats[i] = bb.getFloat();
-                nodeLngs[i] = bb.getFloat();
-            }
-
-            // Read CSR first_edge_offsets ((numNodes + 1) * 4 bytes)
-            firstEdgeOffsets = new int[numNodes + 1];
-            for (int i = 0; i <= numNodes; i++) {
-                firstEdgeOffsets[i] = bb.getInt();
-            }
-
-            // Read Edges (numEdges * 24 bytes: int id, int target, float len, byte hw, byte oneway, byte speed, byte flags, int gOff, short gLen, short res)
-            edgeUIdx = new int[numEdges];
-            for (int u = 0; u < numNodes; u++) {
-                int start = firstEdgeOffsets[u];
-                int end = firstEdgeOffsets[u + 1];
-                for (int k = start; k < end; k++) {
-                    edgeUIdx[k] = u;
+    private void loadFromManifest(File dir, File manifestFile) {
+        try {
+            byte[] data;
+            try (FileInputStream fis = new FileInputStream(manifestFile)) {
+                data = new byte[(int) manifestFile.length()];
+                int off = 0;
+                while (off < data.length) {
+                    int n = fis.read(data, off, data.length - off);
+                    if (n < 0) break;
+                    off += n;
                 }
             }
+            JSONObject manifest = new JSONObject(new String(data, StandardCharsets.UTF_8));
+            JSONArray packsArr = manifest.optJSONArray("packs");
+            if (packsArr == null) return;
 
-            edgeTargetIdx = new int[numEdges];
-            edgeLengthMeters = new float[numEdges];
-            edgeHwType = new byte[numEdges];
-            edgeOneway = new byte[numEdges];
-            edgeMaxSpeed = new byte[numEdges];
-            edgeGeomOffset = new int[numEdges];
-            edgeGeomLength = new short[numEdges];
+            for (int i = 0; i < packsArr.length(); i++) {
+                JSONObject po = packsArr.getJSONObject(i);
+                String pid = po.optString("pack_id", "");
+                boolean isBb = po.optBoolean("is_backbone", false);
+                JSONObject bbox = po.optJSONObject("bbox");
+                JSONArray files = po.optJSONArray("files");
+                if (pid.isEmpty() || bbox == null || files == null) continue;
 
-            for (int j = 0; j < numEdges; j++) {
-                int eid = bb.getInt();
-                edgeTargetIdx[j] = bb.getInt();
-                edgeLengthMeters[j] = bb.getFloat();
-                edgeHwType[j] = bb.get();
-                edgeOneway[j] = bb.get();
-                edgeMaxSpeed[j] = bb.get();
-                byte flg = bb.get();
-                edgeGeomOffset[j] = bb.getInt();
-                edgeGeomLength[j] = bb.getShort();
-                short res = bb.getShort();
-            }
+                String roadsName = null;
+                String spatialName = null;
+                for (int j = 0; j < files.length(); j++) {
+                    JSONObject fo = files.getJSONObject(j);
+                    String role = fo.optString("role", "");
+                    if ("roads".equals(role)) roadsName = fo.optString("name", "");
+                    if ("spatial".equals(role)) spatialName = fo.optString("name", "");
+                }
+                if (roadsName == null || spatialName == null) continue;
 
-            // Read Geometries (numGeom * 8 bytes: float lat, float lng)
-            if (numGeom > 0) {
-                geomLats = new float[numGeom];
-                geomLngs = new float[numGeom];
-                for (int g = 0; g < numGeom; g++) {
-                    geomLats[g] = bb.getFloat();
-                    geomLngs[g] = bb.getFloat();
+                File rf = new File(dir, roadsName);
+                File sf = new File(dir, spatialName);
+                if (!rf.isFile() || !sf.isFile()) continue;
+
+                PackDescriptor desc = new PackDescriptor(
+                        pid, isBb,
+                        bbox.optDouble("min_lat", 90.0),
+                        bbox.optDouble("min_lng", 180.0),
+                        bbox.optDouble("max_lat", -90.0),
+                        bbox.optDouble("max_lng", -180.0),
+                        rf, sf
+                );
+                descriptors.add(desc);
+
+                // Validate eagerly (opening via MappedByteBuffer uses OS file mapping, not heap!)
+                if (isBb && backbonePack == null) {
+                    backbonePack = MappedGraphPack.open(pid, rf, sf);
+                    backbonePackId = pid;
+                } else if (!isBb && openRegional.size() < MAX_OPEN_REGIONAL_PACKS) {
+                    openRegional.put(pid, MappedGraphPack.open(pid, rf, sf));
                 }
             }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed parsing offline manifest: " + e.getMessage());
         }
-
-        // 2. Load india_spatial_index.bin
-        File spatialFile = new File(spatialBinPath);
-        if (!spatialFile.exists()) {
-            throw new Exception("Spatial index binary not found at: " + spatialBinPath);
-        }
-
-        try (FileInputStream fis = new FileInputStream(spatialFile);
-             FileChannel channel = fis.getChannel()) {
-            ByteBuffer bb = ByteBuffer.allocateDirect((int) spatialFile.length());
-            channel.read(bb);
-            bb.flip();
-            bb.order(ByteOrder.LITTLE_ENDIAN);
-
-            byte[] sMagic = new byte[4];
-            bb.get(sMagic);
-            if (!Arrays.equals(sMagic, SPATIAL_MAGIC)) {
-                throw new Exception("Invalid SPATIAL_MAGIC");
-            }
-
-            int sVer = bb.getInt();
-            spatialMinLat = bb.getFloat();
-            spatialMinLng = bb.getFloat();
-            spatialMaxLat = bb.getFloat();
-            spatialMaxLng = bb.getFloat();
-            spatialCellSize = bb.getFloat();
-            spatialRows = bb.getShort() & 0xFFFF;
-            spatialCols = bb.getShort() & 0xFFFF;
-            int totalEntries = bb.getInt();
-
-            int totalCells = spatialRows * spatialCols;
-            cellOffsets = new int[totalCells + 1];
-            for (int i = 0; i <= totalCells; i++) {
-                cellOffsets[i] = bb.getInt();
-            }
-
-            cellEntries = new int[totalEntries];
-            for (int j = 0; j < totalEntries; j++) {
-                cellEntries[j] = bb.getInt();
-            }
-        }
-
-        isLoaded = true;
-        Log.i(TAG, String.format("AStarRouter loaded successfully in %d ms: Nodes=%d, Edges=%d, Grid=%dx%d",
-            (System.currentTimeMillis() - t0), numNodes, numEdges, spatialRows, spatialCols));
     }
 
-    public static double haversineM(double lat1, double lon1, double lat2, double lon2) {
-        if (Math.abs(lat1 - lat2) < 0.000005 && Math.abs(lon1 - lon2) < 0.000005) {
-            return 0.0;
+    public synchronized boolean isLoaded() {
+        return !closed && (backbonePack != null || !openRegional.isEmpty() || !descriptors.isEmpty());
+    }
+
+    public synchronized List<String> getLoadedPackIds() {
+        List<String> ids = new ArrayList<>();
+        for (PackDescriptor d : descriptors) ids.add(d.packId);
+        return ids;
+    }
+
+    public synchronized boolean hasPackCoverageFor(double lat, double lng) {
+        if (closed) return false;
+        for (PackDescriptor d : descriptors) {
+            if (d.coversPoint(lat, lng)) return true;
         }
-        final double R = 6371000.0;
-        double dLat = Math.toRadians(lat2 - lat1);
-        double dLon = Math.toRadians(lon2 - lon1);
-        double a = Math.sin(dLat / 2.0) * Math.sin(dLat / 2.0) +
-                   Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) *
-                   Math.sin(dLon / 2.0) * Math.sin(dLon / 2.0);
-        double c = 2.0 * Math.atan2(Math.sqrt(Math.min(1.0, Math.max(0.0, a))),
-                                    Math.sqrt(Math.max(0.0, 1.0 - a)));
-        return R * c;
+        return false;
+    }
+
+    private synchronized MappedGraphPack acquirePack(PackDescriptor desc) {
+        if (desc == null || closed) return null;
+        if (desc.isBackbone && desc.packId.equals(backbonePackId) && backbonePack != null && !backbonePack.isClosed()) {
+            return backbonePack;
+        }
+        MappedGraphPack cached = openRegional.get(desc.packId);
+        if (cached != null && !cached.isClosed()) {
+            return cached;
+        }
+        try {
+            MappedGraphPack opened = MappedGraphPack.open(desc.packId, desc.roadsFile, desc.spatialFile);
+            if (desc.isBackbone) {
+                if (backbonePack != null) backbonePack.close();
+                backbonePack = opened;
+                backbonePackId = desc.packId;
+            } else {
+                while (openRegional.size() >= MAX_OPEN_REGIONAL_PACKS) {
+                    String eldestKey = openRegional.keySet().iterator().next();
+                    MappedGraphPack evicted = openRegional.remove(eldestKey);
+                    if (evicted != null) evicted.close();
+                }
+                openRegional.put(desc.packId, opened);
+            }
+            return opened;
+        } catch (IOException e) {
+            Log.w(TAG, "Failed opening pack " + desc.packId + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private PackDescriptor selectBestDescriptorForPoint(double lat, double lng, boolean preferRegional) {
+        List<PackDescriptor> regional = new ArrayList<>();
+        PackDescriptor bb = null;
+        for (PackDescriptor d : descriptors) {
+            if (!d.coversPoint(lat, lng)) continue;
+            if (d.isBackbone) bb = d;
+            else regional.add(d);
+        }
+        if (preferRegional && !regional.isEmpty()) {
+            Collections.sort(regional, new Comparator<PackDescriptor>() {
+                @Override
+                public int compare(PackDescriptor a, PackDescriptor b) {
+                    return Double.compare(a.bboxArea(), b.bboxArea());
+                }
+            });
+            return regional.get(0);
+        }
+        if (bb != null) return bb;
+        return regional.isEmpty() ? null : regional.get(0);
+    }
+
+    private List<PackDescriptor> selectCoveringBoth(double lat1, double lng1, double lat2, double lng2) {
+        List<PackDescriptor> regional = new ArrayList<>();
+        PackDescriptor bb = null;
+        for (PackDescriptor d : descriptors) {
+            if (d.coversPoint(lat1, lng1) && d.coversPoint(lat2, lng2)) {
+                if (d.isBackbone) bb = d;
+                else regional.add(d);
+            }
+        }
+        Collections.sort(regional, new Comparator<PackDescriptor>() {
+            @Override
+            public int compare(PackDescriptor a, PackDescriptor b) {
+                return Double.compare(a.bboxArea(), b.bboxArea());
+            }
+        });
+        if (bb != null) regional.add(bb);
+        return regional;
+    }
+
+    public synchronized MappedGraphPack acquireNetworkForPoint(double lat, double lng) {
+        PackDescriptor d = selectBestDescriptorForPoint(lat, lng, true);
+        return acquirePack(d);
+    }
+
+    public synchronized GpsMapMatcher.MatchResult matchPoint(
+            double lat,
+            double lng,
+            float accuracyM,
+            float bearingDeg,
+            float speedMps,
+            long timestampMs,
+            GpsMapMatcher.PrevMatchState prevState) {
+        MappedGraphPack pack = acquireNetworkForPoint(lat, lng);
+        if (pack == null) {
+            return GpsMapMatcher.MatchResult.unavailable(
+                    GpsMapMatcher.MatchStatus.UNAVAILABLE_NO_COVERAGE,
+                    "No installed offline pack covers coordinate"
+            );
+        }
+        return matcher.match(pack, lat, lng, accuracyM, bearingDeg, speedMps, timestampMs, prevState, 0.0, 6);
     }
 
     public SnapResult snapToNearestEdge(double lat, double lng) {
         return snapToNearestEdge(lat, lng, 2);
     }
 
-    public SnapResult snapToNearestEdge(double lat, double lng, int searchRadiusCells) {
-        if (!isLoaded || numEdges == 0) return null;
-
-        int rCenter = (int) ((lat - spatialMinLat) / spatialCellSize);
-        int cCenter = (int) ((lng - spatialMinLng) / spatialCellSize);
-
-        Set<Integer> candidateEdgeIds = new HashSet<>();
-        for (int dr = -searchRadiusCells; dr <= searchRadiusCells; dr++) {
-            int r = rCenter + dr;
-            if (r >= 0 && r < spatialRows) {
-                for (int dc = -searchRadiusCells; dc <= searchRadiusCells; dc++) {
-                    int c = cCenter + dc;
-                    if (c >= 0 && c < spatialCols) {
-                        int cellIdx = r * spatialCols + c;
-                        int start = cellOffsets[cellIdx];
-                        int end = cellOffsets[cellIdx + 1];
-                        for (int k = start; k < end; k++) {
-                            candidateEdgeIds.add(cellEntries[k]);
-                        }
-                    }
-                }
-            }
+    public synchronized SnapResult snapToNearestEdge(double lat, double lng, int searchRadiusCells) {
+        MappedGraphPack pack = acquireNetworkForPoint(lat, lng);
+        if (pack == null) return null;
+        GpsMapMatcher.MatchResult mr = matcher.match(
+                pack, lat, lng, 15f, Float.NaN, 0f, 0L, null, Math.max(500.0, searchRadiusCells * 400.0), 1
+        );
+        if (!mr.valid || mr.candidates.isEmpty()) return null;
+        GpsMapMatcher.CandidateProjection cp = mr.candidates.get(0);
+        int pts = pack.getEdgeGeomCount(cp.edgeIdx);
+        double[][] shape = new double[pts][2];
+        for (int i = 0; i < pts; i++) {
+            shape[i][0] = pack.getEdgeGeomLat(cp.edgeIdx, i);
+            shape[i][1] = pack.getEdgeGeomLng(cp.edgeIdx, i);
         }
-
-        if (candidateEdgeIds.isEmpty()) {
-            int limit = Math.min(numEdges, 500);
-            for (int i = 0; i < limit; i++) candidateEdgeIds.add(i);
-        }
-
-        int bestEdgeId = -1;
-        double bestDistM = Double.MAX_VALUE;
-        double bestProjLat = lat;
-        double bestProjLng = lng;
-        double bestUToProjM = 0.0;
-
-        for (int eid : candidateEdgeIds) {
-            if (eid < 0 || eid >= numEdges) continue;
-            int u = edgeUIdx[eid];
-            int v = edgeTargetIdx[eid];
-            int gOff = edgeGeomOffset[eid];
-            int gLen = edgeGeomLength[eid];
-
-            int totalPts = 2 + (gLen > 0 ? gLen : 0);
-            double[] ptsLat = new double[totalPts];
-            double[] ptsLng = new double[totalPts];
-
-            ptsLat[0] = nodeLats[u];
-            ptsLng[0] = nodeLngs[u];
-            if (gLen > 0) {
-                for (int k = 0; k < gLen; k++) {
-                    ptsLat[1 + k] = geomLats[gOff + k];
-                    ptsLng[1 + k] = geomLngs[gOff + k];
-                }
-            }
-            ptsLat[totalPts - 1] = nodeLats[v];
-            ptsLng[totalPts - 1] = nodeLngs[v];
-
-            double accumEdgeM = 0.0;
-            for (int segI = 0; segI < totalPts - 1; segI++) {
-                double p1Lat = ptsLat[segI];
-                double p1Lng = ptsLng[segI];
-                double p2Lat = ptsLat[segI + 1];
-                double p2Lng = ptsLng[segI + 1];
-                double segLenM = haversineM(p1Lat, p1Lng, p2Lat, p2Lng);
-
-                double midLatRad = Math.toRadians((p1Lat + p2Lat) / 2.0);
-                double cosLat = Math.cos(midLatRad);
-                double dx = (p2Lng - p1Lng) * cosLat;
-                double dy = p2Lat - p1Lat;
-                double px = (lng - p1Lng) * cosLat;
-                double py = lat - p1Lat;
-
-                double segSq = dx * dx + dy * dy;
-                double frac = 0.0;
-                if (segSq > 1e-12) {
-                    frac = Math.max(0.0, Math.min(1.0, (px * dx + py * dy) / segSq));
-                }
-
-                double projLat = p1Lat + frac * (p2Lat - p1Lat);
-                double projLng = p1Lng + frac * (p2Lng - p1Lng);
-                double distM = haversineM(lat, lng, projLat, projLng);
-
-                if (distM < bestDistM) {
-                    bestDistM = distM;
-                    bestEdgeId = eid;
-                    bestProjLat = projLat;
-                    bestProjLng = projLng;
-                    bestUToProjM = accumEdgeM + (frac * segLenM);
-                }
-
-                accumEdgeM += segLenM;
-            }
-        }
-
-        if (bestEdgeId == -1) return null;
-
-        double edgeLen = edgeLengthMeters[bestEdgeId];
-        double bestProjToVM = Math.max(0.0, edgeLen - bestUToProjM);
-
-        int u = edgeUIdx[bestEdgeId];
-        int v = edgeTargetIdx[bestEdgeId];
-        int gOff = edgeGeomOffset[bestEdgeId];
-        int gLen = edgeGeomLength[bestEdgeId];
-        int totalPts = 2 + (gLen > 0 ? gLen : 0);
-        double[][] shape = new double[totalPts][2];
-        shape[0][0] = nodeLats[u];
-        shape[0][1] = nodeLngs[u];
-        if (gLen > 0) {
-            for (int k = 0; k < gLen; k++) {
-                shape[1 + k][0] = geomLats[gOff + k];
-                shape[1 + k][1] = geomLngs[gOff + k];
-            }
-        }
-        shape[totalPts - 1][0] = nodeLats[v];
-        shape[totalPts - 1][1] = nodeLngs[v];
-
         return new SnapResult(
-            bestEdgeId, u, v, bestProjLat, bestProjLng, bestDistM,
-            bestUToProjM, bestProjToVM, edgeLen, edgeOneway[bestEdgeId], shape
+                cp.edgeId, cp.uNodeIdx, cp.vNodeIdx,
+                cp.snappedLat, cp.snappedLng, cp.perpDistanceM,
+                cp.uToProjM, cp.projToVM, cp.edgeLengthM,
+                cp.oneway, shape
         );
     }
 
     public RouteResult routeAStar(double startLat, double startLng, double destLat, double destLng) {
-        long t0 = System.currentTimeMillis();
+        return routeAStar(startLat, startLng, destLat, destLng, Float.NaN);
+    }
 
-        SnapResult snapStart = snapToNearestEdge(startLat, startLng);
-        SnapResult snapDest = snapToNearestEdge(destLat, destLng);
+    public synchronized RouteResult routeAStar(
+            double startLat, double startLng, double destLat, double destLng, float bearingDeg) {
+        long tStartNs = System.nanoTime();
+        if (closed || !isLoaded()) {
+            return unavailableResult(0.0, "Offline road graph not loaded", "graph_not_loaded");
+        }
+        if (!GpsMapMatcher.isValidCoordinate(startLat, startLng)
+                || !GpsMapMatcher.isValidCoordinate(destLat, destLng)) {
+            return unavailableResult(0.0, "Invalid GPS or destination coordinates", "invalid_coordinates");
+        }
 
-        if (snapStart == null || snapDest == null) {
-            double straightKm = Math.round((haversineM(startLat, startLng, destLat, destLng) / 1000.0) * 100.0) / 100.0;
-            double durMin = Math.round(Math.max(1.0, (straightKm / 45.0) * 60.0) * 10.0) / 10.0;
-            String durText = durMin < 60 ? ((int) durMin + " min") : (((int) durMin / 60) + " hr " + ((int) durMin % 60) + " min");
-            return new RouteResult(
-                false, straightKm, durMin, durText, "straight_line",
-                new double[][]{{startLng, startLat}, {destLng, destLat}},
-                new double[]{straightKm, 0.0}, 0, (System.currentTimeMillis() - t0),
-                "Could not snap coordinates onto offline road network"
+        String lastErr = "out_of_coverage";
+        List<PackDescriptor> candidates = selectCoveringBoth(startLat, startLng, destLat, destLng);
+        for (int i = 0; i < candidates.size(); i++) {
+            PackDescriptor desc = candidates.get(i);
+            MappedGraphPack pack = acquirePack(desc);
+            if (pack == null) continue;
+            GpsMapMatcher activeMatcher = desc.isBackbone
+                    ? new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, 1500.0)
+                    : matcher;
+            RoadPathfinder.RouteResult res = RoadPathfinder.findShortestRoute(
+                    pack, activeMatcher, startLat, startLng, destLat, destLng, bearingDeg, false
             );
-        }
-
-        // Special Case: Same road edge
-        if (snapStart.edgeId == snapDest.edgeId && snapStart.uToProjDistMeters <= snapDest.uToProjDistMeters) {
-            double segmentM = snapDest.uToProjDistMeters - snapStart.uToProjDistMeters;
-            double totalKm = Math.round(((snapStart.distToProjMeters + segmentM + snapDest.distToProjMeters) / 1000.0) * 100.0) / 100.0;
-            double durMin = Math.round(Math.max(1.0, (totalKm / 45.0) * 60.0) * 10.0) / 10.0;
-            String durText = durMin < 60 ? ((int) durMin + " min") : (((int) durMin / 60) + " hr " + ((int) durMin % 60) + " min");
-            double[][] coords = new double[][]{
-                {startLng, startLat},
-                {snapStart.projLng, snapStart.projLat},
-                {snapDest.projLng, snapDest.projLat},
-                {destLng, destLat}
-            };
-            double[] cum = new double[]{totalKm, Math.round((segmentM / 1000.0) * 100.0) / 100.0, 0.0, 0.0};
-            return new RouteResult(true, totalKm, durMin, durText, "road", coords, cum, 1, (System.currentTimeMillis() - t0), "Same segment");
-        }
-
-        // Priority Queue with Min-Heap
-        final int TARGET_NODE = -1;
-        PriorityQueue<PQNode> pq = new PriorityQueue<>(Comparator.comparingDouble(a -> a.f));
-        Map<Integer, Double> gScores = new HashMap<>();
-        Map<Integer, Integer> parentEdge = new HashMap<>();
-        Map<Integer, Integer> parentNode = new HashMap<>();
-
-        // Start entry nodes
-        double gInitV = snapStart.distToProjMeters + snapStart.projToVDistMeters;
-        double hInitV = haversineM(nodeLats[snapStart.vIdx], nodeLngs[snapStart.vIdx], snapDest.projLat, snapDest.projLng);
-        pq.add(new PQNode(gInitV + hInitV, gInitV, snapStart.vIdx, snapStart.edgeId));
-        gScores.put(snapStart.vIdx, gInitV);
-
-        if (snapStart.oneway == 0) {
-            double gInitU = snapStart.distToProjMeters + snapStart.uToProjDistMeters;
-            double hInitU = haversineM(nodeLats[snapStart.uIdx], nodeLngs[snapStart.uIdx], snapDest.projLat, snapDest.projLng);
-            pq.add(new PQNode(gInitU + hInitU, gInitU, snapStart.uIdx, snapStart.edgeId));
-            gScores.put(snapStart.uIdx, gInitU);
-        }
-
-        boolean reachedTarget = false;
-        int iterations = 0;
-        final int MAX_ITER = 250000;
-
-        while (!pq.isEmpty() && iterations < MAX_ITER) {
-            iterations++;
-            PQNode curr = pq.poll();
-            if (curr == null) break;
-
-            if (curr.g > gScores.getOrDefault(curr.u, Double.MAX_VALUE)) {
-                continue;
+            if (res.valid) {
+                double elapsedMs = (System.nanoTime() - tStartNs) / 1_000_000.0;
+                return convertPathfinderResult(res, elapsedMs);
             }
+            lastErr = desc.packId + ":" + res.errorReason;
+        }
 
-            if (curr.u == TARGET_NODE) {
-                reachedTarget = true;
+        // Cross-region doorstep-to-backbone-to-doorstep stitch when backbone covers corridor
+        PackDescriptor bbDesc = null;
+        for (PackDescriptor d : descriptors) {
+            if (d.isBackbone && d.coversPoint(startLat, startLng) && d.coversPoint(destLat, destLng)) {
+                bbDesc = d;
                 break;
             }
-
-            // Connection to TARGET
-            if (curr.u == snapDest.uIdx) {
-                double cost = curr.g + snapDest.uToProjDistMeters;
-                if (cost < gScores.getOrDefault(TARGET_NODE, Double.MAX_VALUE)) {
-                    gScores.put(TARGET_NODE, cost);
-                    parentEdge.put(TARGET_NODE, snapDest.edgeId);
-                    parentNode.put(TARGET_NODE, curr.u);
-                    pq.add(new PQNode(cost, cost, TARGET_NODE, snapDest.edgeId));
-                }
-            }
-            if (snapDest.oneway == 0 && curr.u == snapDest.vIdx) {
-                double cost = curr.g + snapDest.projToVDistMeters;
-                if (cost < gScores.getOrDefault(TARGET_NODE, Double.MAX_VALUE)) {
-                    gScores.put(TARGET_NODE, cost);
-                    parentEdge.put(TARGET_NODE, snapDest.edgeId);
-                    parentNode.put(TARGET_NODE, curr.u);
-                    pq.add(new PQNode(cost, cost, TARGET_NODE, snapDest.edgeId));
-                }
-            }
-
-            // Relax outgoing edges from node u
-            int startE = firstEdgeOffsets[curr.u];
-            int endE = firstEdgeOffsets[curr.u + 1];
-
-            for (int eIdx = startE; eIdx < endE; eIdx++) {
-                int nxt = edgeTargetIdx[eIdx];
-                double eLen = edgeLengthMeters[eIdx];
-                double newG = curr.g + eLen;
-
-                if (newG < gScores.getOrDefault(nxt, Double.MAX_VALUE)) {
-                    gScores.put(nxt, newG);
-                    parentEdge.put(nxt, eIdx);
-                    parentNode.put(nxt, curr.u);
-                    double h = haversineM(nodeLats[nxt], nodeLngs[nxt], snapDest.projLat, snapDest.projLng);
-                    pq.add(new PQNode(newG + h, newG, nxt, eIdx));
-                }
-            }
         }
-
-        if (reachedTarget) {
-            List<Integer> pathEdges = new ArrayList<>();
-            int curr = TARGET_NODE;
-            while (parentNode.containsKey(curr)) {
-                int eId = parentEdge.get(curr);
-                if (curr != TARGET_NODE) {
-                    pathEdges.add(eId);
-                }
-                curr = parentNode.get(curr);
-            }
-            // Reverse to obtain order from start to finish
-            List<Integer> reversedEdges = new ArrayList<>();
-            for (int i = pathEdges.size() - 1; i >= 0; i--) {
-                reversedEdges.add(pathEdges.get(i));
-            }
-
-            List<double[]> coordsList = new ArrayList<>();
-            coordsList.add(new double[]{startLng, startLat});
-            coordsList.add(new double[]{snapStart.projLng, snapStart.projLat});
-
-            for (int eid : reversedEdges) {
-                int gOff = edgeGeomOffset[eid];
-                int gLen = edgeGeomLength[eid];
-                if (gLen > 0) {
-                    for (int k = 0; k < gLen; k++) {
-                        coordsList.add(new double[]{geomLngs[gOff + k], geomLats[gOff + k]});
+        if (bbDesc != null) {
+            MappedGraphPack bb = acquirePack(bbDesc);
+            PackDescriptor dOrig = selectBestDescriptorForPoint(startLat, startLng, true);
+            PackDescriptor dDest = selectBestDescriptorForPoint(destLat, destLng, true);
+            if (bb != null) {
+                double[] pStart = findNearestBackbonePortal(bb, startLat, startLng);
+                double[] pDest = findNearestBackbonePortal(bb, destLat, destLng);
+                if (pStart != null && pDest != null) {
+                    RouteResult stitched = tryStitchedRoute(
+                            bb, dOrig, dDest, startLat, startLng, pStart, pDest, destLat, destLng, bearingDeg, tStartNs
+                    );
+                    if (stitched != null && stitched.success) {
+                        return stitched;
                     }
                 }
-                int v = edgeTargetIdx[eid];
-                coordsList.add(new double[]{nodeLngs[v], nodeLats[v]});
             }
-
-            coordsList.add(new double[]{snapDest.projLng, snapDest.projLat});
-            coordsList.add(new double[]{destLng, destLat});
-
-            double totalRoadM = gScores.get(TARGET_NODE) + snapDest.distToProjMeters;
-            double totalKm = Math.round((totalRoadM / 1000.0) * 100.0) / 100.0;
-            double durMin = Math.round(Math.max(1.0, (totalKm / 50.0) * 60.0) * 10.0) / 10.0;
-            String durText = durMin < 60 ? ((int) durMin + " min") : (((int) durMin / 60) + " hr " + ((int) durMin % 60) + " min");
-
-            int nCoords = coordsList.size();
-            double[][] coordsArr = new double[nCoords][2];
-            for (int i = 0; i < nCoords; i++) coordsArr[i] = coordsList.get(i);
-
-            double[] cumRem = new double[nCoords];
-            double running = 0.0;
-            for (int i = nCoords - 2; i >= 0; i--) {
-                double seg = haversineM(coordsArr[i][1], coordsArr[i][0], coordsArr[i + 1][1], coordsArr[i + 1][0]) / 1000.0;
-                running += seg;
-                cumRem[i] = Math.round(running * 100.0) / 100.0;
-            }
-
-            return new RouteResult(
-                true, totalKm, durMin, durText, "road", coordsArr, cumRem,
-                reversedEdges.size(), (System.currentTimeMillis() - t0),
-                "Offline A* route found"
-            );
         }
 
-        // Disconnected fallback
-        double straightKm = Math.round((haversineM(startLat, startLng, destLat, destLng) / 1000.0) * 100.0) / 100.0;
-        double durMin = Math.round(Math.max(1.0, (straightKm / 45.0) * 60.0) * 10.0) / 10.0;
-        String durText = durMin < 60 ? ((int) durMin + " min") : (((int) durMin / 60) + " hr " + ((int) durMin % 60) + " min");
-        return new RouteResult(
-            false, straightKm, durMin, durText, "straight_line",
-            new double[][]{{startLng, startLat}, {destLng, destLat}},
-            new double[]{straightKm, 0.0}, 0, (System.currentTimeMillis() - t0),
-            "Disconnected road network"
+        double elapsedMs = (System.nanoTime() - tStartNs) / 1_000_000.0;
+        return unavailableResult(elapsedMs, "Offline route unavailable: " + lastErr, lastErr);
+    }
+
+    private double[] findNearestBackbonePortal(MappedGraphPack bb, double lat, double lng) {
+        double[] radii = {1200.0, 4000.0, 12000.0, 25000.0};
+        for (double r : radii) {
+            List<Integer> cands = bb.queryCandidateEdgeIndices(lat, lng, r);
+            if (cands.isEmpty()) continue;
+            double bestD = Double.POSITIVE_INFINITY;
+            double[] bestPt = null;
+            for (int eIdx : cands) {
+                int u = bb.getEdgeU(eIdx);
+                if (u < 0) continue;
+                double pLat = bb.getNodeLat(u);
+                double pLng = bb.getNodeLng(u);
+                double d = GpsMapMatcher.haversineMeters(lat, lng, pLat, pLng);
+                if (d < bestD) {
+                    bestD = d;
+                    bestPt = new double[]{pLat, pLng};
+                }
+            }
+            if (bestPt != null) return bestPt;
+        }
+        return null;
+    }
+
+    private RouteResult tryStitchedRoute(
+            MappedGraphPack bb,
+            PackDescriptor dOrig,
+            PackDescriptor dDest,
+            double sLat, double sLng,
+            double[] pStart, double[] pDest,
+            double dLat, double dLng,
+            float bearingDeg,
+            long tStartNs) {
+        List<RoadPathfinder.RouteResult> legs = new ArrayList<>(3);
+        GpsMapMatcher legMatcher = new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, 1500.0);
+
+        if (dOrig != null && !dOrig.isBackbone
+                && GpsMapMatcher.haversineMeters(sLat, sLng, pStart[0], pStart[1]) > 250.0) {
+            MappedGraphPack pO = acquirePack(dOrig);
+            if (pO == null) return null;
+            RoadPathfinder.RouteResult l1 = RoadPathfinder.findShortestRoute(
+                    pO, legMatcher, sLat, sLng, pStart[0], pStart[1], bearingDeg, false
+            );
+            if (!l1.valid) return null;
+            legs.add(l1);
+        }
+
+        RoadPathfinder.RouteResult l2 = RoadPathfinder.findShortestRoute(
+                bb, legMatcher, pStart[0], pStart[1], pDest[0], pDest[1], Float.NaN, false
         );
+        if (!l2.valid) return null;
+        legs.add(l2);
+
+        if (dDest != null && !dDest.isBackbone
+                && GpsMapMatcher.haversineMeters(pDest[0], pDest[1], dLat, dLng) > 250.0) {
+            MappedGraphPack pD = acquirePack(dDest);
+            if (pD == null) return null;
+            RoadPathfinder.RouteResult l3 = RoadPathfinder.findShortestRoute(
+                    pD, legMatcher, pDest[0], pDest[1], dLat, dLng, Float.NaN, false
+            );
+            if (!l3.valid) return null;
+            legs.add(l3);
+        }
+
+        double totalKm = 0.0;
+        double totalMin = 0.0;
+        List<Double> latLngMerged = new ArrayList<>();
+        List<Integer> edgeIdsMerged = new ArrayList<>();
+        StringBuilder packCombo = new StringBuilder();
+        for (RoadPathfinder.RouteResult lg : legs) {
+            totalKm += lg.distanceKm;
+            totalMin += lg.durationMin;
+            if (packCombo.length() > 0) packCombo.append("+");
+            packCombo.append(lg.packId);
+            if (lg.edgeIds != null) {
+                for (int eid : lg.edgeIds) edgeIdsMerged.add(eid);
+            }
+            if (lg.geometryLatLng != null) {
+                for (int k = 0; k + 1 < lg.geometryLatLng.length; k += 2) {
+                    double la = lg.geometryLatLng[k];
+                    double lo = lg.geometryLatLng[k + 1];
+                    int sz = latLngMerged.size();
+                    if (sz >= 2 && Math.abs(latLngMerged.get(sz - 2) - la) < 1e-6
+                            && Math.abs(latLngMerged.get(sz - 1) - lo) < 1e-6) {
+                        continue;
+                    }
+                    latLngMerged.add(la);
+                    latLngMerged.add(lo);
+                }
+            }
+        }
+
+        totalKm = Math.round(totalKm * 100.0) / 100.0;
+        totalMin = Math.round(totalMin * 10.0) / 10.0;
+        int nPts = latLngMerged.size() / 2;
+        double[][] coordsLonLat = new double[nPts][2];
+        for (int i = 0; i < nPts; i++) {
+            coordsLonLat[i][0] = latLngMerged.get(i * 2 + 1);
+            coordsLonLat[i][1] = latLngMerged.get(i * 2);
+        }
+        double[] cumRem = computeCumulativeRemainingKm(coordsLonLat);
+        int[] edgeIdsArr = new int[edgeIdsMerged.size()];
+        for (int i = 0; i < edgeIdsMerged.size(); i++) edgeIdsArr[i] = edgeIdsMerged.get(i);
+
+        double elapsedMs = (System.nanoTime() - tStartNs) / 1_000_000.0;
+        RoadPathfinder.RouteResult first = legs.get(0);
+        RoadPathfinder.RouteResult last = legs.get(legs.size() - 1);
+        return new RouteResult(
+                true, totalKm, totalMin, TripRouteManager.formatDuration(totalMin),
+                "road", coordsLonLat, cumRem, edgeIdsArr.length, elapsedMs,
+                "Offline stitched OSM A* via " + packCombo,
+                TripRouteManager.RouteSource.OFFLINE_ASTAR.sourceKey,
+                packCombo.toString(),
+                edgeIdsArr,
+                first.matchedStartLat, first.matchedStartLng,
+                last.matchedDestLat, last.matchedDestLng,
+                ""
+        );
+    }
+
+    private RouteResult convertPathfinderResult(RoadPathfinder.RouteResult res, double elapsedMs) {
+        int nPts = res.geometryLatLng == null ? 0 : (res.geometryLatLng.length / 2);
+        double[][] coordsLonLat = new double[nPts][2];
+        for (int i = 0; i < nPts; i++) {
+            coordsLonLat[i][0] = res.geometryLatLng[i * 2 + 1]; // lng
+            coordsLonLat[i][1] = res.geometryLatLng[i * 2];     // lat
+        }
+        double[] cumRem = computeCumulativeRemainingKm(coordsLonLat);
+        return new RouteResult(
+                true,
+                res.distanceKm,
+                res.durationMin,
+                res.durationText,
+                "road",
+                coordsLonLat,
+                cumRem,
+                res.edgeIds == null ? 0 : res.edgeIds.length,
+                elapsedMs,
+                "Offline OSM A* via pack '" + res.packId + "'",
+                TripRouteManager.RouteSource.OFFLINE_ASTAR.sourceKey,
+                res.packId,
+                res.edgeIds,
+                res.matchedStartLat,
+                res.matchedStartLng,
+                res.matchedDestLat,
+                res.matchedDestLng,
+                ""
+        );
+    }
+
+    private static double[] computeCumulativeRemainingKm(double[][] coordsLonLat) {
+        int n = coordsLonLat.length;
+        double[] cum = new double[n];
+        if (n == 0) return cum;
+        double running = 0.0;
+        for (int i = n - 2; i >= 0; i--) {
+            double lon1 = coordsLonLat[i][0];
+            double lat1 = coordsLonLat[i][1];
+            double lon2 = coordsLonLat[i + 1][0];
+            double lat2 = coordsLonLat[i + 1][1];
+            running += GpsMapMatcher.haversineMeters(lat1, lon1, lat2, lon2) / 1000.0;
+            cum[i] = Math.round(running * 1000.0) / 1000.0;
+        }
+        cum[n - 1] = 0.0;
+        return cum;
+    }
+
+    private static RouteResult unavailableResult(double elapsedMs, String message, String reason) {
+        return new RouteResult(
+                false, Double.NaN, Double.NaN, "Unavailable",
+                "unavailable", new double[0][0], new double[0],
+                0, elapsedMs, message,
+                TripRouteManager.RouteSource.UNAVAILABLE.sourceKey,
+                "", null, Double.NaN, Double.NaN, Double.NaN, Double.NaN, reason
+        );
+    }
+
+    @Override
+    public synchronized void close() {
+        closed = true;
+        if (backbonePack != null) {
+            backbonePack.close();
+            backbonePack = null;
+        }
+        for (MappedGraphPack p : openRegional.values()) {
+            p.close();
+        }
+        openRegional.clear();
+        descriptors.clear();
     }
 }
