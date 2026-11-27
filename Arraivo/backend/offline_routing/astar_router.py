@@ -1,614 +1,425 @@
-"""
-Custom A* Pathfinding and Offline Road Routing Engine for Arraivo.
-Features:
-- Admissible Haversine distance heuristic: f(n) = g(n) + h(n)
-- Sub-millisecond 2D spatial grid coordinate snapping
-- Directed graph routing respecting one-ways and turn restrictions
-- Exact edge-by-edge road distance calculation
-- Full polyline geometry reconstruction
-- Disconnected component and unreachable destination handling
-- Ground-truth validation against Dijkstra reference calculation
+"""Multi-pack Offline A* & Reference Dijkstra Router over Memory-Mapped OSM Graph Packs.
+
+Supports:
+  - Manifest-driven regional packs + All-India National Highway Backbone
+  - Zero-copy mmap loading via MappedGraphPack (millisecond startup, minimal RAM)
+  - GPS Map Matching with heading/one-way awareness & multi-candidate snapping
+  - Bidirectional same-edge routing fix & speed-based travel duration estimation
+  - Cross-region local -> backbone -> local stitching via shared OSM IDs
+  - Strict failure reporting ("unavailable"): never disguises Haversine as road distance
 """
 
-import struct
-import math
+from __future__ import annotations
+
 import heapq
-import time
+import json
+import math
 import os
-from typing import List, Tuple, Dict, Any, Optional
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
-ROADS_MAGIC = b"ARVG"
-SPATIAL_MAGIC = b"ARVS"
+from .map_matcher import (
+    GpsMapMatcher,
+    MapMatchResult,
+    PrevMatchState,
+    haversine_meters,
+    is_valid_coordinate,
+)
+from .mapped_pack import DEFAULT_SPEED_KMH, MappedGraphPack
+from .road_pathfinder import (
+    PathfinderResult,
+    find_shortest_route,
+    format_duration,
+)
 
-class SnapResult:
-    def __init__(
-        self,
-        edge_id: int,
-        u_idx: int,
-        v_idx: int,
-        proj_lat: float,
-        proj_lng: float,
-        dist_to_proj_m: float,
-        u_to_proj_dist_m: float,
-        proj_to_v_dist_m: float,
-        edge_length_m: float,
-        oneway: int,
-        shape_coords: List[Tuple[float, float]]
-    ):
-        self.edge_id = edge_id
-        self.u_idx = u_idx
-        self.v_idx = v_idx
-        self.proj_lat = proj_lat
-        self.proj_lng = proj_lng
-        self.dist_to_proj_m = dist_to_proj_m
-        self.u_to_proj_dist_m = u_to_proj_dist_m
-        self.proj_to_v_dist_m = proj_to_v_dist_m
-        self.edge_length_m = edge_length_m
-        self.oneway = oneway
-        self.shape_coords = shape_coords
 
-class RouteResult:
-    def __init__(
-        self,
-        success: bool,
-        distance_km: float,
-        duration_min: float,
-        duration_text: str,
-        route_type: str,
-        coordinates: List[List[float]], # [[lon, lat], ...]
-        cumulative_remaining_km: List[float],
-        edge_count: int,
-        calculation_time_ms: float,
-        message: str = ""
-    ):
-        self.success = success
-        self.distance_km = distance_km
-        self.duration_min = duration_min
-        self.duration_text = duration_text
-        self.route_type = route_type
-        self.coordinates = coordinates
-        self.cumulative_remaining_km = cumulative_remaining_km
-        self.edge_count = edge_count
-        self.calculation_time_ms = calculation_time_ms
-        self.message = message
+def _compute_cumulative_remaining_km(coords_lon_lat: List[List[float]]) -> List[float]:
+    n = len(coords_lon_lat)
+    if n == 0:
+        return []
+    cum = [0.0] * n
+    running = 0.0
+    for i in range(n - 2, -1, -1):
+        lon1, lat1 = coords_lon_lat[i]
+        lon2, lat2 = coords_lon_lat[i + 1]
+        running += haversine_meters(lat1, lon1, lat2, lon2) / 1000.0
+        cum[i] = round(running, 3)
+    cum[-1] = 0.0
+    return cum
+
+
+@dataclass
+class AStarRouteResult:
+    success: bool
+    distance_km: Optional[float]
+    duration_min: Optional[float]
+    duration_text: str
+    route_type: str
+    coordinates: List[List[float]] = field(default_factory=list)  # [[lng, lat], ...]
+    cumulative_remaining_km: List[float] = field(default_factory=list)
+    edge_count: int = 0
+    calculation_time_ms: float = 0.0
+    message: str = ""
+    route_source: str = "unavailable"
+    pack_id: str = ""
+    edge_ids: List[int] = field(default_factory=list)
+    matched_start: Optional[Tuple[float, float]] = None
+    matched_dest: Optional[Tuple[float, float]] = None
+    error_reason: str = ""
+    nodes_explored: int = 0
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "success": self.success,
             "distance_km": self.distance_km,
-            "road_distance_km": self.distance_km if self.route_type == "road" else None,
+            "road_distance_km": self.distance_km if self.success else None,
             "duration_min": self.duration_min,
             "duration_text": self.duration_text,
             "route_type": self.route_type,
+            "route_source": self.route_source,
             "coordinates": self.coordinates,
             "cumulative_remaining_km": self.cumulative_remaining_km,
             "edge_count": self.edge_count,
-            "calculation_time_ms": self.calculation_time_ms,
-            "message": self.message
+            "calculation_time_ms": round(self.calculation_time_ms, 2),
+            "message": self.message,
+            "pack_id": self.pack_id,
+            "edge_ids": self.edge_ids,
+            "matched_start": list(self.matched_start) if self.matched_start else None,
+            "matched_dest": list(self.matched_dest) if self.matched_dest else None,
+            "error_reason": self.error_reason,
+            "nodes_explored": self.nodes_explored,
         }
 
-def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    if abs(lat1 - lat2) < 0.000005 and abs(lon1 - lon2) < 0.000005:
-        return 0.0
-    r = 6371000.0
-    p1 = math.radians(lat1)
-    p2 = math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = (math.sin(dp / 2.0) ** 2) + math.cos(p1) * math.cos(p2) * (math.sin(dl / 2.0) ** 2)
-    c = 2.0 * math.atan2(math.sqrt(min(1.0, max(0.0, a))), math.sqrt(max(0.0, 1.0 - a)))
-    return r * c
 
 class AStarRouter:
-    def __init__(self, roads_bin_path: str, spatial_bin_path: str):
-        self.roads_bin_path = roads_bin_path
-        self.spatial_bin_path = spatial_bin_path
+    """Multi-pack offline router backing FastAPI and Python verification suites."""
 
-        self.num_nodes = 0
-        self.num_edges = 0
-        self.num_geom = 0
+    def __init__(
+        self,
+        roads_bin_path: Optional[str] = None,
+        spatial_bin_path: Optional[str] = None,
+        dist_dir: Optional[str] = None,
+    ):
+        self.packs: Dict[str, MappedGraphPack] = {}
+        self.pack_meta: Dict[str, Dict[str, Any]] = {}
+        self.backbone_id: Optional[str] = None
+        self.matcher = GpsMapMatcher()
+        self.is_loaded: bool = False
+        self.num_nodes: int = 0
+        self.num_edges: int = 0
+        self.load_errors: List[str] = []
 
-        # Node arrays: indexed by node_idx (0 <= i < num_nodes)
-        self.node_osm_ids: List[int] = []
-        self.node_lats: List[float] = []
-        self.node_lngs: List[float] = []
+        resolved_dist = dist_dir
+        if not resolved_dist and roads_bin_path:
+            resolved_dist = os.path.dirname(roads_bin_path)
+        if not resolved_dist:
+            resolved_dist = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 
-        # CSR first_edge offsets: size (num_nodes + 1)
-        self.first_edge_offsets: List[int] = []
+        manifest_path = os.path.join(resolved_dist, "manifest.json")
+        if os.path.isfile(manifest_path):
+            self._load_from_manifest(resolved_dist, manifest_path)
 
-        # Edge arrays: indexed by edge_id (0 <= j < num_edges)
-        self.edge_u_idx: List[int] = []
-        self.edge_target_idx: List[int] = []
-        self.edge_length_m: List[float] = []
-        self.edge_hw_type: List[int] = []
-        self.edge_oneway: List[int] = []
-        self.edge_max_speed: List[int] = []
-        self.edge_geom_offset: List[int] = []
-        self.edge_geom_length: List[int] = []
+        # Fallback explicit single-file constructor load (used by cross-lang or isolated graph tests)
+        if not self.packs and roads_bin_path and spatial_bin_path:
+            if os.path.isfile(roads_bin_path) and os.path.isfile(spatial_bin_path):
+                try:
+                    p = MappedGraphPack("default", roads_bin_path, spatial_bin_path)
+                    self.packs["default"] = p
+                    self.pack_meta["default"] = {
+                        "pack_id": "default",
+                        "is_backbone": p.is_backbone,
+                        "bbox": {
+                            "min_lat": p.min_lat,
+                            "min_lng": p.min_lng,
+                            "max_lat": p.max_lat,
+                            "max_lng": p.max_lng,
+                        },
+                    }
+                    if p.is_backbone:
+                        self.backbone_id = "default"
+                except Exception as exc:
+                    self.load_errors.append(f"default:{exc}")
 
-        # Geometry coordinates
-        self.geom_lats: List[float] = []
-        self.geom_lngs: List[float] = []
+        self._refresh_totals()
 
-        # Spatial Grid Index
-        self.spatial_min_lat = 0.0
-        self.spatial_min_lng = 0.0
-        self.spatial_max_lat = 0.0
-        self.spatial_max_lng = 0.0
-        self.spatial_cell_size = 0.1
-        self.spatial_rows = 0
-        self.spatial_cols = 0
-        self.cell_offsets: List[int] = []
-        self.cell_entries: List[int] = []
+    def _load_from_manifest(self, dist_dir: str, manifest_path: str) -> None:
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as exc:
+            self.load_errors.append(f"manifest_read:{exc}")
+            return
 
-        self.is_loaded = False
-        self._load_binaries()
-
-    def _load_binaries(self):
-        t0 = time.time()
-        if not os.path.exists(self.roads_bin_path):
-            raise FileNotFoundError(f"Roads binary not found: {self.roads_bin_path}")
-        if not os.path.exists(self.spatial_bin_path):
-            raise FileNotFoundError(f"Spatial index binary not found: {self.spatial_bin_path}")
-
-        # 1. Load india_roads.bin
-        with open(self.roads_bin_path, "rb") as f:
-            header_bytes = f.read(64)
-            magic, version, flags, num_nodes, num_edges, num_geom, min_lat, min_lng, max_lat, max_lng = struct.unpack(
-                "<4sIIIIIffff24x", header_bytes
-            )
-            if magic != ROADS_MAGIC:
-                raise ValueError(f"Invalid roads binary magic: {magic}")
-
-            self.num_nodes = num_nodes
-            self.num_edges = num_edges
-            self.num_geom = num_geom
-
-            # Read nodes
-            nodes_data = f.read(num_nodes * 16)
-            node_unpacker = struct.iter_unpack("<qff", nodes_data)
-            for osm_id, lat, lng in node_unpacker:
-                self.node_osm_ids.append(osm_id)
-                self.node_lats.append(lat)
-                self.node_lngs.append(lng)
-
-            # Read CSR offsets
-            offsets_data = f.read((num_nodes + 1) * 4)
-            self.first_edge_offsets = list(struct.unpack(f"<{num_nodes + 1}I", offsets_data))
-
-            # Read Edges
-            edges_data = f.read(num_edges * 24)
-            edge_unpacker = struct.iter_unpack("<IIfBBBBIHH", edges_data)
-            self.edge_u_idx = [0] * num_edges
-
-            # Reconstruct u_idx from CSR offsets
-            for u in range(num_nodes):
-                start = self.first_edge_offsets[u]
-                end = self.first_edge_offsets[u + 1]
-                for k in range(start, end):
-                    self.edge_u_idx[k] = u
-
-            for e in edge_unpacker:
-                # e: (edge_id, target_idx, length_m, hw_type, oneway, max_speed, flags, geom_offset, geom_length, reserved)
-                self.edge_target_idx.append(e[1])
-                self.edge_length_m.append(e[2])
-                self.edge_hw_type.append(e[3])
-                self.edge_oneway.append(e[4])
-                self.edge_max_speed.append(e[5])
-                self.edge_geom_offset.append(e[7])
-                self.edge_geom_length.append(e[8])
-
-            # Read Geometries
-            if num_geom > 0:
-                geom_data = f.read(num_geom * 8)
-                geom_unpacker = struct.iter_unpack("<ff", geom_data)
-                for lat, lng in geom_unpacker:
-                    self.geom_lats.append(lat)
-                    self.geom_lngs.append(lng)
-
-        # 2. Load india_spatial_index.bin
-        with open(self.spatial_bin_path, "rb") as f:
-            header_bytes = f.read(36)
-            s_magic, s_version, s_min_lat, s_min_lng, s_max_lat, s_max_lng, cell_size, rows, cols, total_entries = struct.unpack(
-                "<4sIffff fHHI", header_bytes
-            )
-            if s_magic != SPATIAL_MAGIC:
-                raise ValueError(f"Invalid spatial index magic: {s_magic}")
-
-            self.spatial_min_lat = s_min_lat
-            self.spatial_min_lng = s_min_lng
-            self.spatial_max_lat = s_max_lat
-            self.spatial_max_lng = s_max_lng
-            self.spatial_cell_size = cell_size
-            self.spatial_rows = rows
-            self.spatial_cols = cols
-
-            total_cells = rows * cols
-            offsets_bytes = f.read((total_cells + 1) * 4)
-            self.cell_offsets = list(struct.unpack(f"<{total_cells + 1}I", offsets_bytes))
-
-            entries_bytes = f.read(total_entries * 4)
-            self.cell_entries = list(struct.unpack(f"<{total_entries}I", entries_bytes))
-
-        self.is_loaded = True
-        elapsed_ms = (time.time() - t0) * 1000.0
-        print(f"Loaded AStarRouter in {elapsed_ms:.1f}ms: Nodes={self.num_nodes}, Edges={self.num_edges}, Grid={self.spatial_rows}x{self.spatial_cols}")
-
-    def snap_to_nearest_edge(self, lat: float, lng: float, search_radius_cells: int = 2) -> Optional[SnapResult]:
-        """
-        Snaps GPS coordinate onto nearest road edge using 2D spatial grid.
-        Returns projected point, orthogonal distance, and along-edge split distances.
-        """
-        r_center = int((lat - self.spatial_min_lat) / self.spatial_cell_size)
-        c_center = int((lng - self.spatial_min_lng) / self.spatial_cell_size)
-
-        candidate_edge_ids: Set[int] = set()
-        for dr in range(-search_radius_cells, search_radius_cells + 1):
-            r = r_center + dr
-            if 0 <= r < self.spatial_rows:
-                for dc in range(-search_radius_cells, search_radius_cells + 1):
-                    c = c_center + dc
-                    if 0 <= c < self.spatial_cols:
-                        cell_idx = r * self.spatial_cols + c
-                        start = self.cell_offsets[cell_idx]
-                        end = self.cell_offsets[cell_idx + 1]
-                        for i in range(start, end):
-                            candidate_edge_ids.add(self.cell_entries[i])
-
-        if not candidate_edge_ids:
-            # Fallback: check all edges if outside covered grid or grid empty
-            candidate_edge_ids = set(range(min(self.num_edges, 1000)))
-
-        best_edge_id = -1
-        best_dist_m = float("inf")
-        best_proj_lat = lat
-        best_proj_lng = lng
-        best_u_to_proj_m = 0.0
-        best_proj_to_v_m = 0.0
-
-        for eid in candidate_edge_ids:
-            if eid >= self.num_edges:
+        for pinfo in manifest.get("packs", []):
+            pid = pinfo.get("pack_id")
+            files = pinfo.get("files", [])
+            roads_rel = next((fl["name"] for fl in files if fl.get("role") == "roads"), None)
+            spatial_rel = next((fl["name"] for fl in files if fl.get("role") == "spatial"), None)
+            if not pid or not roads_rel or not spatial_rel:
                 continue
-            u = self.edge_u_idx[eid]
-            v = self.edge_target_idx[eid]
-            g_off = self.edge_geom_offset[eid]
-            g_len = self.edge_geom_length[eid]
+            r_path = os.path.join(dist_dir, roads_rel)
+            s_path = os.path.join(dist_dir, spatial_rel)
+            if not (os.path.isfile(r_path) and os.path.isfile(s_path)):
+                continue
+            try:
+                pack = MappedGraphPack(pid, r_path, s_path)
+                self.packs[pid] = pack
+                self.pack_meta[pid] = pinfo
+                if pinfo.get("is_backbone") or pack.is_backbone:
+                    self.backbone_id = pid
+            except Exception as exc:
+                self.load_errors.append(f"{pid}:{exc}")
 
-            # Build full polyline vertices for this edge: u -> shape points -> v
-            pts = [(self.node_lats[u], self.node_lngs[u])]
-            if g_len > 0:
-                for k in range(g_off, g_off + g_len):
-                    pts.append((self.geom_lats[k], self.geom_lngs[k]))
-            pts.append((self.node_lats[v], self.node_lngs[v]))
+    def _refresh_totals(self) -> None:
+        self.is_loaded = len(self.packs) > 0
+        self.num_nodes = sum(p.num_nodes for p in self.packs.values())
+        self.num_edges = sum(p.num_edges for p in self.packs.values())
 
-            # Project coordinate onto polyline segments
-            accum_edge_m = 0.0
-            for seg_i in range(len(pts) - 1):
-                p1_lat, p1_lng = pts[seg_i]
-                p2_lat, p2_lng = pts[seg_i + 1]
-                seg_len_m = haversine_m(p1_lat, p1_lng, p2_lat, p2_lng)
+    def _select_pack_for_point(self, lat: float, lng: float, prefer_regional: bool = True) -> Optional[MappedGraphPack]:
+        regional_matches: List[MappedGraphPack] = []
+        backbone_pack = self.packs.get(self.backbone_id) if self.backbone_id else None
+        for pid, pack in self.packs.items():
+            if pid == self.backbone_id:
+                continue
+            if pack.in_coverage(lat, lng):
+                regional_matches.append(pack)
+        if regional_matches and prefer_regional:
+            # Prefer smallest area bounding box containing the point cleanly
+            regional_matches.sort(key=lambda p: (p.max_lat - p.min_lat) * (p.max_lng - p.min_lng))
+            return regional_matches[0]
+        if backbone_pack and backbone_pack.in_coverage(lat, lng):
+            return backbone_pack
+        return regional_matches[0] if regional_matches else None
 
-                # Flat projection approximation for local segment
-                mid_lat_rad = math.radians((p1_lat + p2_lat) / 2.0)
-                cos_lat = math.cos(mid_lat_rad)
-                dx = (p2_lng - p1_lng) * cos_lat
-                dy = p2_lat - p1_lat
-                px = (lng - p1_lng) * cos_lat
-                py = lat - p1_lat
+    def _packs_covering_both(self, lat1: float, lng1: float, lat2: float, lng2: float) -> List[MappedGraphPack]:
+        regional: List[MappedGraphPack] = []
+        for pid, pack in self.packs.items():
+            if pid == self.backbone_id:
+                continue
+            if pack.in_coverage(lat1, lng1) and pack.in_coverage(lat2, lng2):
+                regional.append(pack)
+        regional.sort(key=lambda p: (p.max_lat - p.min_lat) * (p.max_lng - p.min_lng))
+        bb = self.packs.get(self.backbone_id) if self.backbone_id else None
+        if bb and bb.in_coverage(lat1, lng1) and bb.in_coverage(lat2, lng2):
+            regional.append(bb)
+        return regional
 
-                seg_sq = dx * dx + dy * dy
-                frac = 0.0
-                if seg_sq > 1e-12:
-                    frac = max(0.0, min(1.0, (px * dx + py * dy) / seg_sq))
-
-                proj_lat = p1_lat + frac * (p2_lat - p1_lat)
-                proj_lng = p1_lng + frac * (p2_lng - p1_lng)
-                dist_m = haversine_m(lat, lng, proj_lat, proj_lng)
-
-                if dist_m < best_dist_m:
-                    best_dist_m = dist_m
-                    best_edge_id = eid
-                    best_proj_lat = proj_lat
-                    best_proj_lng = proj_lng
-                    best_u_to_proj_m = accum_edge_m + (frac * seg_len_m)
-
-                accum_edge_m += seg_len_m
-
-        if best_edge_id == -1:
+    def match_gps(
+        self,
+        lat: float,
+        lng: float,
+        *,
+        accuracy_m: Optional[float] = None,
+        bearing_deg: Optional[float] = None,
+        speed_mps: Optional[float] = None,
+        timestamp_ms: Optional[int] = None,
+        prev_state: Optional[PrevMatchState] = None,
+    ) -> Optional[MapMatchResult]:
+        pack = self._select_pack_for_point(lat, lng, prefer_regional=True)
+        if pack is None:
             return None
-
-        edge_len = self.edge_length_m[best_edge_id]
-        best_proj_to_v_m = max(0.0, edge_len - best_u_to_proj_m)
-
-        # Extract shape coordinates
-        u = self.edge_u_idx[best_edge_id]
-        v = self.edge_target_idx[best_edge_id]
-        g_off = self.edge_geom_offset[best_edge_id]
-        g_len = self.edge_geom_length[best_edge_id]
-        pts = [(self.node_lats[u], self.node_lngs[u])]
-        if g_len > 0:
-            for k in range(g_off, g_off + g_len):
-                pts.append((self.geom_lats[k], self.geom_lngs[k]))
-        pts.append((self.node_lats[v], self.node_lngs[v]))
-
-        return SnapResult(
-            edge_id=best_edge_id,
-            u_idx=u,
-            v_idx=v,
-            proj_lat=best_proj_lat,
-            proj_lng=best_proj_lng,
-            dist_to_proj_m=best_dist_m,
-            u_to_proj_dist_m=best_u_to_proj_m,
-            proj_to_v_dist_m=best_proj_to_v_m,
-            edge_length_m=edge_len,
-            oneway=self.edge_oneway[best_edge_id],
-            shape_coords=pts
+        return self.matcher.match(
+            lat,
+            lng,
+            in_coverage_fn=pack.in_coverage,
+            query_candidates_fn=pack.query_candidates,
+            get_edge_geom_fn=pack.get_edge_geom,
+            accuracy_m=accuracy_m,
+            bearing_deg=bearing_deg,
+            speed_mps=speed_mps,
+            timestamp_ms=timestamp_ms,
+            prev_state=prev_state,
         )
+
+    def _to_result(self, pf: PathfinderResult, elapsed_ms: float) -> AStarRouteResult:
+        if not pf.valid or pf.distance_km is None:
+            return AStarRouteResult(
+                success=False,
+                distance_km=None,
+                duration_min=None,
+                duration_text="Unavailable",
+                route_type="unavailable",
+                calculation_time_ms=elapsed_ms,
+                message=pf.error_reason or "No offline route available",
+                route_source="unavailable",
+                pack_id=pf.pack_id,
+                error_reason=pf.error_reason,
+                nodes_explored=pf.settled_nodes,
+            )
+        coords_lon_lat = [[round(lng, 6), round(lat, 6)] for (lat, lng) in pf.geometry]
+        cum_rem = _compute_cumulative_remaining_km(coords_lon_lat)
+        return AStarRouteResult(
+            success=True,
+            distance_km=round(pf.distance_km, 2),
+            duration_min=round(pf.duration_min or 0.0, 1),
+            duration_text=pf.duration_text,
+            route_type="road",
+            coordinates=coords_lon_lat,
+            cumulative_remaining_km=cum_rem,
+            edge_count=len(pf.edge_ids),
+            calculation_time_ms=elapsed_ms,
+            message=f"Offline OSM A* via pack '{pf.pack_id}'",
+            route_source="offline_astar",
+            pack_id=pf.pack_id,
+            edge_ids=pf.edge_ids,
+            matched_start=pf.matched_start,
+            matched_dest=pf.matched_dest,
+            error_reason="",
+            nodes_explored=pf.settled_nodes,
+        )
+
+    def _find_backbone_portal(
+        self, lat: float, lng: float, local_pack: Optional[MappedGraphPack], backbone: MappedGraphPack
+    ) -> Optional[Tuple[float, float]]:
+        """Find nearest major highway junction present in backbone within 15km using bounded spatial lookup."""
+        for rad in (1200.0, 4000.0, 12000.0, 25000.0):
+            cands = backbone.query_candidates(lat, lng, rad)
+            if not cands:
+                continue
+            best_pt: Optional[Tuple[float, float]] = None
+            best_d = float("inf")
+            for ev in cands:
+                nrec = backbone.nodes[ev.u_node_idx]
+                plat, plng = float(nrec["lat"]), float(nrec["lng"])
+                d = haversine_meters(lat, lng, plat, plng)
+                if d < best_d:
+                    best_d = d
+                    best_pt = (plat, plng)
+            if best_pt is not None:
+                return best_pt
+        return None
 
     def route_astar(
         self,
-        start_lat: float,
-        start_lng: float,
-        dest_lat: float,
-        dest_lng: float,
-        dest_name: str = "Destination"
-    ) -> RouteResult:
-        """
-        Executes custom A* shortest-path routing over the directed road graph.
-        Formula: f(n) = g(n) + h(n), where h(n) = Haversine distance to destination.
-        """
+        lat1: float,
+        lon1: float,
+        lat2: float,
+        lon2: float,
+        bearing_deg: Optional[float] = None,
+        use_dijkstra_reference: bool = False,
+    ) -> AStarRouteResult:
         t0 = time.time()
-
-        # Step 1: Snap start and destination to nearest road edges
-        snap_start = self.snap_to_nearest_edge(start_lat, start_lng)
-        snap_dest = self.snap_to_nearest_edge(dest_lat, dest_lng)
-
-        if not snap_start or not snap_dest:
-            straight_km = round(haversine_m(start_lat, start_lng, dest_lat, dest_lng) / 1000.0, 2)
-            dur_min = round(max(1.0, (straight_km / 45.0) * 60.0), 1)
-            dur_text = f"{int(dur_min)} min" if dur_min < 60 else f"{int(dur_min//60)} hr {int(dur_min%60)} min"
-            return RouteResult(
+        if not self.is_loaded:
+            return AStarRouteResult(
                 success=False,
-                distance_km=straight_km,
-                duration_min=dur_min,
-                duration_text=dur_text,
-                route_type="straight_line",
-                coordinates=[[start_lng, start_lat], [dest_lng, dest_lat]],
-                cumulative_remaining_km=[straight_km, 0.0],
-                edge_count=0,
-                calculation_time_ms=(time.time() - t0) * 1000.0,
-                message="Could not snap to road network. Used straight-line distance."
+                distance_km=None,
+                duration_min=None,
+                duration_text="Unavailable",
+                route_type="unavailable",
+                message="Offline road graph not loaded",
+                error_reason="graph_not_loaded",
             )
 
-        # Special Case: Start and destination snap to the SAME directed road segment
-        if snap_start.edge_id == snap_dest.edge_id:
-            if snap_start.u_to_proj_dist_m <= snap_dest.u_to_proj_dist_m:
-                segment_dist_m = snap_dest.u_to_proj_dist_m - snap_start.u_to_proj_dist_m
-                total_dist_km = round((snap_start.dist_to_proj_m + segment_dist_m + snap_dest.dist_to_proj_m) / 1000.0, 2)
-                coords = [
-                    [start_lng, start_lat],
-                    [snap_start.proj_lng, snap_start.proj_lat],
-                    [snap_dest.proj_lng, snap_dest.proj_lat],
-                    [dest_lng, dest_lat]
-                ]
-                cum_rem = [total_dist_km, round(segment_dist_m / 1000.0, 2), 0.0, 0.0]
-                dur_min = round(max(1.0, (total_dist_km / 45.0) * 60.0), 1)
-                dur_text = f"{int(dur_min)} min" if dur_min < 60 else f"{int(dur_min//60)} hr {int(dur_min%60)} min"
-                return RouteResult(
-                    success=True,
-                    distance_km=total_dist_km,
-                    duration_min=dur_min,
-                    duration_text=dur_text,
-                    route_type="road",
-                    coordinates=coords,
-                    cumulative_remaining_km=cum_rem,
-                    edge_count=1,
-                    calculation_time_ms=(time.time() - t0) * 1000.0,
-                    message="Same road edge segment travel"
-                )
-
-        # Step 2: Initialize A* Priority Queue
-        # Virtual TARGET node represented by index -1
-        TARGET_NODE = -1
-        pq = []
-        g_scores: Dict[int, float] = {}
-        parent_edge: Dict[int, int] = {}
-        parent_node: Dict[int, int] = {}
-
-        # Can enter graph via snap_start.v_idx (forward along edge)
-        g_init_v = snap_start.dist_to_proj_m + snap_start.proj_to_v_dist_m
-        h_init_v = haversine_m(self.node_lats[snap_start.v_idx], self.node_lngs[snap_start.v_idx], snap_dest.proj_lat, snap_dest.proj_lng)
-        heapq.heappush(pq, (g_init_v + h_init_v, g_init_v, snap_start.v_idx, snap_start.edge_id))
-        g_scores[snap_start.v_idx] = g_init_v
-
-        # If edge is two-way, can also enter via snap_start.u_idx
-        if snap_start.oneway == 0:
-            g_init_u = snap_start.dist_to_proj_m + snap_start.u_to_proj_dist_m
-            h_init_u = haversine_m(self.node_lats[snap_start.u_idx], self.node_lngs[snap_start.u_idx], snap_dest.proj_lat, snap_dest.proj_lng)
-            heapq.heappush(pq, (g_init_u + h_init_u, g_init_u, snap_start.u_idx, snap_start.edge_id))
-            g_scores[snap_start.u_idx] = g_init_u
-
-        reached_target = False
-        max_iterations = 250000
-        iterations = 0
-
-        while pq and iterations < max_iterations:
-            iterations += 1
-            f, g, u, in_edge = heapq.heappop(pq)
-
-            if g > g_scores.get(u, float("inf")):
-                continue
-
-            if u == TARGET_NODE:
-                reached_target = True
-                break
-
-            # If node u is the source of snap_dest, connect to TARGET
-            if u == snap_dest.u_idx:
-                cost_to_target = g + snap_dest.u_to_proj_dist_m
-                if cost_to_target < g_scores.get(TARGET_NODE, float("inf")):
-                    g_scores[TARGET_NODE] = cost_to_target
-                    parent_edge[TARGET_NODE] = snap_dest.edge_id
-                    parent_node[TARGET_NODE] = u
-                    heapq.heappush(pq, (cost_to_target, cost_to_target, TARGET_NODE, snap_dest.edge_id))
-
-            # If edge is two-way and node u is v_idx, connect to TARGET
-            if snap_dest.oneway == 0 and u == snap_dest.v_idx:
-                cost_to_target = g + snap_dest.proj_to_v_dist_m
-                if cost_to_target < g_scores.get(TARGET_NODE, float("inf")):
-                    g_scores[TARGET_NODE] = cost_to_target
-                    parent_edge[TARGET_NODE] = snap_dest.edge_id
-                    parent_node[TARGET_NODE] = u
-                    heapq.heappush(pq, (cost_to_target, cost_to_target, TARGET_NODE, snap_dest.edge_id))
-
-            # Relax standard outgoing edges from node u
-            start_e = self.first_edge_offsets[u]
-            end_e = self.first_edge_offsets[u + 1]
-
-            for e_idx in range(start_e, end_e):
-                nxt = self.edge_target_idx[e_idx]
-                e_len = self.edge_length_m[e_idx]
-                new_g = g + e_len
-
-                if new_g < g_scores.get(nxt, float("inf")):
-                    g_scores[nxt] = new_g
-                    parent_edge[nxt] = e_idx
-                    parent_node[nxt] = u
-                    # Admissible heuristic: great-circle distance to destination projected point
-                    h = haversine_m(self.node_lats[nxt], self.node_lngs[nxt], snap_dest.proj_lat, snap_dest.proj_lng)
-                    heapq.heappush(pq, (new_g + h, new_g, nxt, e_idx))
-
-        # Reconstruct path
-        if reached_target:
-            path_edges = []
-            curr = TARGET_NODE
-            while curr in parent_node:
-                e_id = parent_edge[curr]
-                if curr != TARGET_NODE:
-                    path_edges.append(e_id)
-                curr = parent_node[curr]
-            path_edges.reverse()
-
-            # Assemble full coordinates
-            coords: List[List[float]] = [[start_lng, start_lat], [snap_start.proj_lng, snap_start.proj_lat]]
-
-            for eid in path_edges:
-                g_off = self.edge_geom_offset[eid]
-                g_len = self.edge_geom_length[eid]
-                if g_len > 0:
-                    for k in range(g_off, g_off + g_len):
-                        coords.append([self.geom_lngs[k], self.geom_lats[k]])
-                v = self.edge_target_idx[eid]
-                coords.append([self.node_lngs[v], self.node_lats[v]])
-
-            coords.append([snap_dest.proj_lng, snap_dest.proj_lat])
-            coords.append([dest_lng, dest_lat])
-
-            # Total road distance = g_scores[TARGET_NODE] + snap_dest.dist_to_proj_m
-            total_road_m = g_scores[TARGET_NODE] + snap_dest.dist_to_proj_m
-
-            # Compute cumulative remaining distances
-            N = len(coords)
-            cum_rem = [0.0] * N
-            running = 0.0
-            for i in range(N - 2, -1, -1):
-                seg = haversine_m(coords[i][1], coords[i][0], coords[i+1][1], coords[i+1][0]) / 1000.0
-                running += seg
-                cum_rem[i] = round(running, 2)
-
-            total_dist_km = round(total_road_m / 1000.0, 2)
-            dur_min = round(max(1.0, (total_dist_km / 50.0) * 60.0), 1)
-            dur_text = f"{int(dur_min)} min" if dur_min < 60 else f"{int(dur_min//60)} hr {int(dur_min%60)} min"
-
-            return RouteResult(
-                success=True,
-                distance_km=total_dist_km,
-                duration_min=dur_min,
-                duration_text=dur_text,
-                route_type="road",
-                coordinates=coords,
-                cumulative_remaining_km=cum_rem,
-                edge_count=len(path_edges),
-                calculation_time_ms=(time.time() - t0) * 1000.0,
-                message="A* road route calculated successfully"
+        if not is_valid_coordinate(lat1, lon1) or not is_valid_coordinate(lat2, lon2):
+            return AStarRouteResult(
+                success=False,
+                distance_km=None,
+                duration_min=None,
+                duration_text="Unavailable",
+                route_type="unavailable",
+                message="Invalid coordinates",
+                error_reason="invalid_coordinates",
             )
 
-        # Fallback if disconnected subgraph
-        straight_km = round(haversine_m(start_lat, start_lng, dest_lat, dest_lng) / 1000.0, 2)
-        dur_min = round(max(1.0, (straight_km / 45.0) * 60.0), 1)
-        dur_text = f"{int(dur_min)} min" if dur_min < 60 else f"{int(dur_min//60)} hr {int(dur_min%60)} min"
-        return RouteResult(
+        # 1. Try single pack covering both points (regional all-roads preferred, then backbone)
+        last_error = "out_of_coverage"
+        candidates = self._packs_covering_both(lat1, lon1, lat2, lon2)
+        for pack in candidates:
+            snap_lim = 1500.0 if pack.is_backbone else 600.0
+            pf = find_shortest_route(
+                pack,
+                self.matcher,
+                lat1,
+                lon1,
+                lat2,
+                lon2,
+                bearing_deg=bearing_deg,
+                use_dijkstra_reference=use_dijkstra_reference,
+                max_snap_radius_m=snap_lim,
+            )
+            if pf.valid:
+                return self._to_result(pf, (time.time() - t0) * 1000.0)
+            last_error = f"{pack.pack_id}:{pf.error_reason}"
+
+        # 2. Cross-region stitch via National Backbone if origin and destination sit in separate packs
+        bb = self.packs.get(self.backbone_id) if self.backbone_id else None
+        p_orig = self._select_pack_for_point(lat1, lon1, prefer_regional=True)
+        p_dest = self._select_pack_for_point(lat2, lon2, prefer_regional=True)
+        if bb is not None and bb.in_coverage(lat1, lon1) and bb.in_coverage(lat2, lon2):
+            portal_o = self._find_backbone_portal(lat1, lon1, p_orig, bb)
+            portal_d = self._find_backbone_portal(lat2, lon2, p_dest, bb)
+            if portal_o and portal_d:
+                legs: List[PathfinderResult] = []
+                ok_stitch = True
+                if p_orig and p_orig.pack_id != bb.pack_id and haversine_meters(lat1, lon1, portal_o[0], portal_o[1]) > 250.0:
+                    l1 = find_shortest_route(p_orig, self.matcher, lat1, lon1, portal_o[0], portal_o[1], bearing_deg=bearing_deg, use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=800.0)
+                    if not l1.valid:
+                        ok_stitch = False
+                    else:
+                        legs.append(l1)
+                if ok_stitch:
+                    l2 = find_shortest_route(bb, self.matcher, portal_o[0], portal_o[1], portal_d[0], portal_d[1], use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=1500.0)
+                    if not l2.valid:
+                        ok_stitch = False
+                    else:
+                        legs.append(l2)
+                if ok_stitch and p_dest and p_dest.pack_id != bb.pack_id and haversine_meters(portal_d[0], portal_d[1], lat2, lon2) > 250.0:
+                    l3 = find_shortest_route(p_dest, self.matcher, portal_d[0], portal_d[1], lat2, lon2, use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=800.0)
+                    if not l3.valid:
+                        ok_stitch = False
+                    else:
+                        legs.append(l3)
+                if ok_stitch and legs:
+                    total_km = round(sum(lg.distance_km or 0.0 for lg in legs), 2)
+                    total_min = round(sum(lg.duration_min or 0.0 for lg in legs), 1)
+                    merged_geom: List[Tuple[float, float]] = []
+                    merged_edges: List[int] = []
+                    total_settled = sum(lg.settled_nodes for lg in legs)
+                    for lg in legs:
+                        merged_edges.extend(lg.edge_ids)
+                        for pt in lg.geometry:
+                            if not merged_geom or abs(merged_geom[-1][0] - pt[0]) > 1e-6 or abs(merged_geom[-1][1] - pt[1]) > 1e-6:
+                                merged_geom.append(pt)
+                    combined_pf = PathfinderResult(
+                        valid=True,
+                        distance_km=total_km,
+                        duration_min=total_min,
+                        duration_text=format_duration(total_min),
+                        geometry=merged_geom,
+                        edge_ids=merged_edges,
+                        matched_start=legs[0].matched_start,
+                        matched_dest=legs[-1].matched_dest,
+                        pack_id="+".join(lg.pack_id for lg in legs),
+                        route_source="offline_astar",
+                        settled_nodes=total_settled,
+                    )
+                    return self._to_result(combined_pf, (time.time() - t0) * 1000.0)
+
+        return AStarRouteResult(
             success=False,
-            distance_km=straight_km,
-            duration_min=dur_min,
-            duration_text=dur_text,
-            route_type="straight_line",
-            coordinates=[[start_lng, start_lat], [dest_lng, dest_lat]],
-            cumulative_remaining_km=[straight_km, 0.0],
-            edge_count=0,
+            distance_km=None,
+            duration_min=None,
+            duration_text="Unavailable",
+            route_type="unavailable",
             calculation_time_ms=(time.time() - t0) * 1000.0,
-            message="No road route path exists between locations (disconnected network)"
+            message=f"Offline route unavailable ({last_error})",
+            route_source="unavailable",
+            error_reason=last_error,
         )
 
-    def route_dijkstra_reference(
-        self,
-        start_lat: float,
-        start_lng: float,
-        dest_lat: float,
-        dest_lng: float
-    ) -> float:
-        """
-        Dijkstra shortest path calculation (h(n) = 0) used as ground-truth correctness reference.
-        """
-        snap_start = self.snap_to_nearest_edge(start_lat, start_lng)
-        snap_dest = self.snap_to_nearest_edge(dest_lat, dest_lng)
-        if not snap_start or not snap_dest:
-            return -1.0
+    def route_dijkstra_reference(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        res = self.route_astar(lat1, lon1, lat2, lon2, use_dijkstra_reference=True)
+        return float(res.distance_km) if (res.success and res.distance_km is not None) else -1.0
 
-        if snap_start.edge_id == snap_dest.edge_id:
-            if snap_start.u_to_proj_dist_m <= snap_dest.u_to_proj_dist_m:
-                seg_dist = snap_dest.u_to_proj_dist_m - snap_start.u_to_proj_dist_m
-                return round((snap_start.dist_to_proj_m + seg_dist + snap_dest.dist_to_proj_m) / 1000.0, 2)
-
-        TARGET_NODE = -1
-        pq = []
-        g_scores: Dict[int, float] = {}
-
-        # Can enter graph via snap_start.v_idx
-        g_init_v = snap_start.dist_to_proj_m + snap_start.proj_to_v_dist_m
-        heapq.heappush(pq, (g_init_v, snap_start.v_idx))
-        g_scores[snap_start.v_idx] = g_init_v
-
-        if snap_start.oneway == 0:
-            g_init_u = snap_start.dist_to_proj_m + snap_start.u_to_proj_dist_m
-            heapq.heappush(pq, (g_init_u, snap_start.u_idx))
-            g_scores[snap_start.u_idx] = g_init_u
-
-        while pq:
-            g, u = heapq.heappop(pq)
-            if g > g_scores.get(u, float("inf")):
-                continue
-            if u == TARGET_NODE:
-                return round((g + snap_dest.dist_to_proj_m) / 1000.0, 2)
-
-            if u == snap_dest.u_idx:
-                cost = g + snap_dest.u_to_proj_dist_m
-                if cost < g_scores.get(TARGET_NODE, float("inf")):
-                    g_scores[TARGET_NODE] = cost
-                    heapq.heappush(pq, (cost, TARGET_NODE))
-
-            if snap_dest.oneway == 0 and u == snap_dest.v_idx:
-                cost = g + snap_dest.proj_to_v_dist_m
-                if cost < g_scores.get(TARGET_NODE, float("inf")):
-                    g_scores[TARGET_NODE] = cost
-                    heapq.heappush(pq, (cost, TARGET_NODE))
-
-            start_e = self.first_edge_offsets[u]
-            end_e = self.first_edge_offsets[u + 1]
-            for e_idx in range(start_e, end_e):
-                nxt = self.edge_target_idx[e_idx]
-                e_len = self.edge_length_m[e_idx]
-                if g + e_len < g_scores.get(nxt, float("inf")):
-                    g_scores[nxt] = g + e_len
-                    heapq.heappush(pq, (g + e_len, nxt))
-        return -1.0
+    def close(self) -> None:
+        for pack in self.packs.values():
+            pack.close()
+        self.packs.clear()
+        self.is_loaded = False
