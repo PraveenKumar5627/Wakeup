@@ -87,13 +87,17 @@ export async function calculateDistance({
     }
   } catch {}
 
-  // 3. Instant Haversine fallback (0ms)
+  // 3. Unavailable — road distance strictly cannot be determined.
+  // STRICT RULE: NEVER misreport straight-line Haversine as road distance.
+  //              NEVER trigger an alarm when distance is unavailable.
   return {
-    distance_km: straightKm,
-    alert: straightKm <= alertDistKm,
-    message: "On the way.",
-    route_type: "straight_line",
-    duration_min: Math.round(straightKm * 2.0),
+    distance_km: null,
+    road_distance_km: null,
+    alert: false,
+    message: "Road distance unavailable. Routing services unreachable.",
+    route_type: "unavailable",
+    is_valid: false,
+    duration_min: null,
     straight_line_km: straightKm,
   };
 }

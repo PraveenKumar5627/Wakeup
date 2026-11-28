@@ -584,6 +584,7 @@ export async function calculateDistance({
   accumulatedTravelledKm,
   accuracy,
   timestamp,
+  tripId = 'active-trip',
 }) {
   const currentLatitude = Number(currentLat);
   const currentLongitude = Number(currentLng);
@@ -670,6 +671,7 @@ export async function calculateDistance({
       accumulated_travelled_km: localTravelledKm,
       accuracy: accuracy != null ? Number(accuracy) : undefined,
       timestamp: timestamp || undefined,
+      trip_id: tripId || undefined,
     };
 
     const response = await fetch(`${BACKEND_URL}/calculate-distance`, {
@@ -981,6 +983,23 @@ export async function saveTrip(tripData) {
   }
 
   return tripItem;
+}
+
+export async function stopActiveTripBackend(tripId = 'active-trip') {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
+    await fetch(`${BACKEND_URL}/api/trip/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trip_id: tripId || 'active-trip' }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 export async function deleteTrip(tripId) {

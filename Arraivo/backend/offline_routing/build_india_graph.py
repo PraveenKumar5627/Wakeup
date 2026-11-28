@@ -176,10 +176,10 @@ def build_all_packs(selected_packs: List[str], merge_existing: bool = True) -> D
         if pid not in pack_specs:
             ordered_reports.append(rep)
 
-    # First-launch defaults: All-India Backbone + TN/KL/BLR detailed regional pack
-    default_ids = [pid for pid in ("india_backbone", "south_tn_kl") if pid in merged_reports_by_id]
-    if not default_ids and ordered_reports:
-        default_ids = [ordered_reports[0]["pack_id"]]
+    # First-launch minimal default: All-India NH/SH Backbone (~119 MB); regional street packs download selectively
+    default_ids = ["india_backbone"] if "india_backbone" in merged_reports_by_id else (
+        [ordered_reports[0]["pack_id"]] if ordered_reports else []
+    )
 
     manifest_path, meta_path = write_manifest_and_metadata(
         DIST_DIR, ordered_reports, default_pack_ids=default_ids, graph_version="2.0.0-osm-india"

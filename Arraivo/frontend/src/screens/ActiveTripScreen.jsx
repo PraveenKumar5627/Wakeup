@@ -61,12 +61,15 @@ export default function ActiveTripScreen({
   const destCity = destination?.city || 'Tamil Nadu';
 
   // Present remaining distance (decreases as user gets closer: e.g. 165 -> 150 -> 100 -> 50 -> 0)
+  const isUnavailable = routeDetails?.routeType === 'unavailable';
   const remDist = remainingDistanceKm != null && Number.isFinite(remainingDistanceKm)
     ? Math.max(0, remainingDistanceKm)
     : null;
   const displayRemDist = remDist !== null
     ? (remDist < 10 ? remDist.toFixed(1) : Math.round(remDist).toString())
-    : (initialDistanceKm != null ? (initialDistanceKm < 10 ? initialDistanceKm.toFixed(1) : Math.round(initialDistanceKm).toString()) : '--');
+    : (!isUnavailable && initialDistanceKm != null
+        ? (initialDistanceKm < 10 ? initialDistanceKm.toFixed(1) : Math.round(initialDistanceKm).toString())
+        : '--');
 
   // Total journey distance established at start (never less than remaining distance)
   const initDist = Math.max(initialDistanceKm || 0, remDist || 0);
@@ -91,6 +94,9 @@ export default function ActiveTripScreen({
 
   // Calculate ETA clock string
   const formatETA = () => {
+    if (isUnavailable && remDist === null && !routeDetails?.durationMin) {
+      return 'Unavailable';
+    }
     const mins = routeDetails?.durationMin || Math.round(((remDist != null ? remDist : initialDistanceKm) || 30) * 2.1);
     const arrival = new Date(Date.now() + mins * 60000);
     let h = arrival.getHours();

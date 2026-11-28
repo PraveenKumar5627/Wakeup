@@ -221,7 +221,7 @@ public class AStarRouter implements Closeable {
             if (legacyRoads.isFile() && legacySpatial.isFile()) {
                 MappedGraphPack pack = MappedGraphPack.open("default", legacyRoads, legacySpatial);
                 PackDescriptor desc = new PackDescriptor(
-                        "default", pack.isClosed(),
+                        "default", (pack.flags & 8) != 0,
                         pack.minLat, pack.minLng, pack.maxLat, pack.maxLng,
                         legacyRoads, legacySpatial
                 );
@@ -473,11 +473,12 @@ public class AStarRouter implements Closeable {
             PackDescriptor desc = candidates.get(i);
             MappedGraphPack pack = acquirePack(desc);
             if (pack == null) continue;
+            double snapLim = desc.isBackbone ? 1500.0 : 750.0;
             GpsMapMatcher activeMatcher = desc.isBackbone
-                    ? new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, 1500.0)
+                    ? new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, snapLim)
                     : matcher;
             RoadPathfinder.RouteResult res = RoadPathfinder.findShortestRoute(
-                    pack, activeMatcher, startLat, startLng, destLat, destLng, bearingDeg, false
+                    pack, activeMatcher, startLat, startLng, destLat, destLng, bearingDeg, false, snapLim
             );
             if (res.valid) {
                 double elapsedMs = (System.nanoTime() - tStartNs) / 1_000_000.0;
@@ -550,30 +551,47 @@ public class AStarRouter implements Closeable {
             long tStartNs) {
         List<RoadPathfinder.RouteResult> legs = new ArrayList<>(3);
         GpsMapMatcher legMatcher = new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, 1500.0);
+        boolean needOrigLeg = false;
+        boolean needDestLeg = false;
+        double origGapM = GpsMapMatcher.haversineMeters(sLat, sLng, pStart[0], pStart[1]);
+        double destGapM = GpsMapMatcher.haversineMeters(pDest[0], pDest[1], dLat, dLng);
 
-        if (dOrig != null && !dOrig.isBackbone
-                && GpsMapMatcher.haversineMeters(sLat, sLng, pStart[0], pStart[1]) > 250.0) {
+        if (dOrig != null && !dOrig.isBackbone && origGapM > 250.0) {
+            needOrigLeg = true;
             MappedGraphPack pO = acquirePack(dOrig);
             if (pO == null) return null;
             RoadPathfinder.RouteResult l1 = RoadPathfinder.findShortestRoute(
-                    pO, legMatcher, sLat, sLng, pStart[0], pStart[1], bearingDeg, false
+                    pO, legMatcher, sLat, sLng, pStart[0], pStart[1], bearingDeg, false, 800.0
             );
             if (!l1.valid) return null;
             legs.add(l1);
+        } else if (origGapM > 1500.0 && (dOrig == null || dOrig.isBackbone)) {
+            return null;
         }
 
+        if (dDest != null && !dDest.isBackbone && destGapM > 250.0) {
+            needDestLeg = true;
+        } else if (destGapM > 1500.0 && (dDest == null || dDest.isBackbone)) {
+            return null;
+        }
+
+        double bbStartLat = needOrigLeg ? pStart[0] : sLat;
+        double bbStartLng = needOrigLeg ? pStart[1] : sLng;
+        double bbEndLat = needDestLeg ? pDest[0] : dLat;
+        double bbEndLng = needDestLeg ? pDest[1] : dLng;
+
         RoadPathfinder.RouteResult l2 = RoadPathfinder.findShortestRoute(
-                bb, legMatcher, pStart[0], pStart[1], pDest[0], pDest[1], Float.NaN, false
+                bb, legMatcher, bbStartLat, bbStartLng, bbEndLat, bbEndLng,
+                needOrigLeg ? Float.NaN : bearingDeg, false, 1500.0
         );
         if (!l2.valid) return null;
         legs.add(l2);
 
-        if (dDest != null && !dDest.isBackbone
-                && GpsMapMatcher.haversineMeters(pDest[0], pDest[1], dLat, dLng) > 250.0) {
+        if (needDestLeg && dDest != null) {
             MappedGraphPack pD = acquirePack(dDest);
             if (pD == null) return null;
             RoadPathfinder.RouteResult l3 = RoadPathfinder.findShortestRoute(
-                    pD, legMatcher, pDest[0], pDest[1], dLat, dLng, Float.NaN, false
+                    pD, legMatcher, pDest[0], pDest[1], dLat, dLng, Float.NaN, false, 800.0
             );
             if (!l3.valid) return null;
             legs.add(l3);

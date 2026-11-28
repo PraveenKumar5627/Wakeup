@@ -332,7 +332,7 @@ class AStarRouter:
         last_error = "out_of_coverage"
         candidates = self._packs_covering_both(lat1, lon1, lat2, lon2)
         for pack in candidates:
-            snap_lim = 1500.0 if pack.is_backbone else 600.0
+            snap_lim = 1500.0 if pack.is_backbone else 750.0
             pf = find_shortest_route(
                 pack,
                 self.matcher,
@@ -358,20 +358,51 @@ class AStarRouter:
             if portal_o and portal_d:
                 legs: List[PathfinderResult] = []
                 ok_stitch = True
-                if p_orig and p_orig.pack_id != bb.pack_id and haversine_meters(lat1, lon1, portal_o[0], portal_o[1]) > 250.0:
-                    l1 = find_shortest_route(p_orig, self.matcher, lat1, lon1, portal_o[0], portal_o[1], bearing_deg=bearing_deg, use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=800.0)
+                need_orig_leg = False
+                need_dest_leg = False
+                orig_gap_m = haversine_meters(lat1, lon1, portal_o[0], portal_o[1])
+                dest_gap_m = haversine_meters(portal_d[0], portal_d[1], lat2, lon2)
+
+                if p_orig and p_orig.pack_id != bb.pack_id and orig_gap_m > 250.0:
+                    need_orig_leg = True
+                    l1 = find_shortest_route(
+                        p_orig, self.matcher, lat1, lon1, portal_o[0], portal_o[1],
+                        bearing_deg=bearing_deg, use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=800.0
+                    )
                     if not l1.valid:
                         ok_stitch = False
                     else:
                         legs.append(l1)
+                elif orig_gap_m > 250.0 and (p_orig is None or p_orig.pack_id == bb.pack_id):
+                    # Origin has no regional pack and is >250m from backbone portal: route directly on backbone only if snappable
+                    if orig_gap_m > 1500.0:
+                        ok_stitch = False
+
                 if ok_stitch:
-                    l2 = find_shortest_route(bb, self.matcher, portal_o[0], portal_o[1], portal_d[0], portal_d[1], use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=1500.0)
+                    if p_dest and p_dest.pack_id != bb.pack_id and dest_gap_m > 250.0:
+                        need_dest_leg = True
+                    elif dest_gap_m > 1500.0 and (p_dest is None or p_dest.pack_id == bb.pack_id):
+                        ok_stitch = False
+
+                if ok_stitch:
+                    bb_start = portal_o if need_orig_leg else (lat1, lon1)
+                    bb_end = portal_d if need_dest_leg else (lat2, lon2)
+                    l2 = find_shortest_route(
+                        bb, self.matcher, bb_start[0], bb_start[1], bb_end[0], bb_end[1],
+                        bearing_deg=None if need_orig_leg else bearing_deg,
+                        use_dijkstra_reference=use_dijkstra_reference,
+                        max_snap_radius_m=1500.0,
+                    )
                     if not l2.valid:
                         ok_stitch = False
                     else:
                         legs.append(l2)
-                if ok_stitch and p_dest and p_dest.pack_id != bb.pack_id and haversine_meters(portal_d[0], portal_d[1], lat2, lon2) > 250.0:
-                    l3 = find_shortest_route(p_dest, self.matcher, portal_d[0], portal_d[1], lat2, lon2, use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=800.0)
+
+                if ok_stitch and need_dest_leg and p_dest is not None:
+                    l3 = find_shortest_route(
+                        p_dest, self.matcher, portal_d[0], portal_d[1], lat2, lon2,
+                        use_dijkstra_reference=use_dijkstra_reference, max_snap_radius_m=800.0
+                    )
                     if not l3.valid:
                         ok_stitch = False
                     else:

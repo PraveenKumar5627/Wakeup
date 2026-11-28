@@ -6,18 +6,21 @@ determines if the user has reached their chosen alert distance threshold.
 """
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 import math
 import os
+import re
+import struct
 import sys
 import time
-from typing import Optional, Tuple, List, Dict, Any
 import urllib.parse
 import urllib.request
-from fastapi import FastAPI, HTTPException
+from typing import Optional, Tuple, List, Dict, Any
+from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, AliasChoices
 
 # Ensure backend directory is in python path for absolute imports regardless of invocation cwd
@@ -25,16 +28,25 @@ _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
-# Initialize Custom Offline A* Routing Engine
+# Initialize Custom Offline A* Routing Engine (Multi-Pack Manifest + Single-Pack Fallback)
 _OFFLINE_ROUTER = None
 try:
     _dist_dir = os.path.join(_BACKEND_DIR, "offline_routing", "dist")
+    _manifest_json = os.path.join(_dist_dir, "manifest.json")
     _roads_bin = os.path.join(_dist_dir, "india_roads.bin")
     _spatial_bin = os.path.join(_dist_dir, "india_spatial_index.bin")
-    if os.path.exists(_roads_bin) and os.path.exists(_spatial_bin):
+    if os.path.isfile(_manifest_json):
         from offline_routing.astar_router import AStarRouter
-        _OFFLINE_ROUTER = AStarRouter(_roads_bin, _spatial_bin)
-        logging.info("Offline AStarRouter loaded successfully in backend.")
+        _candidate_router = AStarRouter(dist_dir=_dist_dir)
+        if _candidate_router.is_loaded:
+            _OFFLINE_ROUTER = _candidate_router
+            logging.info("Offline AStarRouter loaded %d pack(s): %s", len(_OFFLINE_ROUTER.packs), list(_OFFLINE_ROUTER.packs.keys()))
+    elif os.path.exists(_roads_bin) and os.path.exists(_spatial_bin):
+        from offline_routing.astar_router import AStarRouter
+        _candidate_router = AStarRouter(_roads_bin, _spatial_bin)
+        if _candidate_router.is_loaded:
+            _OFFLINE_ROUTER = _candidate_router
+            logging.info("Offline AStarRouter loaded single binary pack in backend.")
 except Exception as _e:
     logging.warning("Offline AStarRouter initialization notice: %s", _e)
 
@@ -192,14 +204,14 @@ class DistanceResponse(BaseModel):
     """
     Output schema returned to the React frontend or mobile client.
     """
-    distance_km: float = Field(..., description="Calculated road or straight-line distance in kilometers")
+    distance_km: Optional[float] = Field(default=None, description="Calculated verified road distance in kilometers, or null when unavailable")
     road_distance_km: Optional[float] = Field(default=None, description="Authoritative driving road distance in kilometers")
     alert: bool = Field(..., description="True if verified road distance <= alert_distance, otherwise False")
     message: str = Field(..., description="Human-readable description of current trip status")
-    route_type: str = Field(default="road", description="'road' for driving distance, 'straight_line' for fallback")
+    route_type: str = Field(default="road", description="'road' for driving distance, 'unavailable' when unverified")
     duration_min: Optional[float] = Field(default=None, description="Estimated driving time in minutes")
     duration_text: Optional[str] = Field(default=None, description="Formatted driving time (e.g. '5 hr 1 min')")
-    straight_line_km: Optional[float] = Field(default=None, description="Straight-line spherical distance for comparison")
+    straight_line_km: Optional[float] = Field(default=None, description="Straight-line spherical distance for reference only")
     travelled_distance_km: float = Field(default=0.0, description="Distance travelled from start in km")
     initial_distance_km: Optional[float] = Field(default=None, description="Initial total distance in km")
     progress_percentage: float = Field(default=0.0, description="Percentage of trip completed (0-100%)")
@@ -208,8 +220,8 @@ class DistanceResponse(BaseModel):
     destination_latitude: Optional[float] = Field(default=None, description="Destination latitude used for this calculation")
     destination_longitude: Optional[float] = Field(default=None, description="Destination longitude used for this calculation")
     calculation_timestamp: Optional[float] = Field(default=None, description="Unix timestamp of when the calculation occurred")
-    calculation_source: Optional[str] = Field(default="osrm", description="Source of distance ('osrm', 'direct_osrm', 'haversine_fallback')")
-    is_valid: bool = Field(default=True, description="True if verified road distance, False if unverified fallback")
+    calculation_source: Optional[str] = Field(default="offline_astar", description="Source of distance ('offline_astar', 'osrm', 'unavailable')")
+    is_valid: bool = Field(default=True, description="True if verified road distance, False if unavailable")
     route_geometry: Optional[List[List[float]]] = Field(default=None, description="GeoJSON coordinates [[lon, lat], ...] of the planned driving road route")
     cumulative_remaining_km: Optional[List[float]] = Field(default=None, description="Precalculated remaining road distance at each vertex along route")
     route_metadata: Optional[Dict[str, Any]] = Field(default=None, description="Metadata including point count, total distance, cached status")
@@ -298,49 +310,64 @@ def compute_cumulative_remaining(coords: Optional[List[List[float]]]) -> List[fl
     return cumulative
 
 
-def get_road_route_full(
+def get_road_route_with_source(
     lat1: float, lon1: float, lat2: float, lon2: float
-) -> Tuple[float, Optional[float], Optional[str], str, Optional[List[List[float]]]]:
+) -> Tuple[Optional[float], Optional[float], Optional[str], str, Optional[List[List[float]]], str]:
     """
-    Calculate actual driving/road distance between two points using
-    OpenStreetMap OSRM routing engines with full road geometry (coordinates).
-    Returns (distance_km, duration_min, duration_text, route_type, geometry_coordinates)
-    where geometry_coordinates is a list of [lon, lat] pairs along the exact driving highway.
+    Calculate actual driving/road distance between two points using:
+    1. Local offline India OSM A* router (`offline_astar`)
+    2. Live OSRM servers (`osrm`)
+    Returns (distance_km, duration_min, duration_text, route_type, geometry_coordinates, source).
+    Never fabricates Haversine as verified road distance; returns (None, None, "Unavailable", "unavailable", None, "unavailable")
+    when no verified road route can be computed.
     """
-    # 1. Validate coordinate validity
+    # 1. Validate coordinate validity (and reject (0, 0) null-island GPS default)
     if not (math.isfinite(lat1) and math.isfinite(lon1) and math.isfinite(lat2) and math.isfinite(lon2)):
-        straight = haversine_distance(lat1, lon1, lat2, lon2) if math.isfinite(lat1) and math.isfinite(lon1) else 0.0
-        return straight, None, None, "straight_line", None
+        return None, None, "Unavailable", "unavailable", None, "unavailable"
 
     if not (-90.0 <= lat1 <= 90.0 and -180.0 <= lon1 <= 180.0 and -90.0 <= lat2 <= 90.0 and -180.0 <= lon2 <= 180.0):
-        straight = haversine_distance(lat1, lon1, lat2, lon2)
-        return straight, None, None, "straight_line", None
+        return None, None, "Unavailable", "unavailable", None, "unavailable"
+
+    if (abs(lat1) < 1e-6 and abs(lon1) < 1e-6) or (abs(lat2) < 1e-6 and abs(lon2) < 1e-6):
+        return None, None, "Unavailable", "unavailable", None, "unavailable"
 
     # If points are virtually identical (< 15 meters apart), return 0.0
     if abs(lat1 - lat2) < 0.00015 and abs(lon1 - lon2) < 0.00015:
-        return 0.0, 0.0, "0 min", "road", [[lon1, lat1], [lon2, lat2]]
+        return 0.0, 0.0, "0 min", "road", [[lon1, lat1], [lon2, lat2]], "offline_astar"
 
     # Cache lookup by 5-decimal coordinates (~1.1m precision) with 3s TTL
     cache_key = (round(lat1, 5), round(lon1, 5), round(lat2, 5), round(lon2, 5))
     now = time.time()
     if cache_key in _ROUTING_CACHE:
         entry = _ROUTING_CACHE[cache_key]
-        if len(entry) == 6:
-            cached_time, cached_dist, cached_dur, cached_text, cached_type, cached_coords = entry
+        if len(entry) == 7:
+            cached_time, cached_dist, cached_dur, cached_text, cached_type, cached_coords, cached_src = entry
             if now - cached_time < _CACHE_TTL_SECONDS:
-                return cached_dist, cached_dur, cached_text, cached_type, cached_coords
+                return cached_dist, cached_dur, cached_text, cached_type, cached_coords, cached_src
 
-    # 1. Custom A* Routing Engine using local India road graph (100% offline, 0ms latency)
+    def _store_cache(dist_val, dur_val, text_val, type_val, coords_val, src_val):
+        if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
+            cutoff = now - _CACHE_TTL_SECONDS
+            expired = [k for k, v in _ROUTING_CACHE.items() if v[0] < cutoff]
+            for k in expired:
+                _ROUTING_CACHE.pop(k, None)
+            if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
+                oldest = sorted(_ROUTING_CACHE.keys(), key=lambda k: _ROUTING_CACHE[k][0])
+                for k in oldest[: len(oldest) // 5]:
+                    _ROUTING_CACHE.pop(k, None)
+        _ROUTING_CACHE[cache_key] = (now, dist_val, dur_val, text_val, type_val, coords_val, src_val)
+
+    # 1. Custom A* Routing Engine using local India road graph (100% offline, 0ms network dependency)
     if _OFFLINE_ROUTER is not None and getattr(_OFFLINE_ROUTER, "is_loaded", False):
         try:
             res = _OFFLINE_ROUTER.route_astar(lat1, lon1, lat2, lon2)
-            if res.success and res.distance_km > 0:
-                _ROUTING_CACHE[cache_key] = (now, res.distance_km, res.duration_min, res.duration_text, "road", res.coordinates)
-                return res.distance_km, res.duration_min, res.duration_text, "road", res.coordinates
+            if res.success and res.distance_km is not None and res.distance_km >= 0:
+                _store_cache(res.distance_km, res.duration_min, res.duration_text, "road", res.coordinates, "offline_astar")
+                return res.distance_km, res.duration_min, res.duration_text, "road", res.coordinates, "offline_astar"
         except Exception as _r_err:
             logging.debug("Local AStarRouter evaluation notice: %s", _r_err)
 
-    # List of OSRM routing servers with overview=full & geometries=geojson for route polyline caching
+    # 2. Online OSRM routing fallback when offline graph is out-of-coverage or cannot snap
     routing_urls = [
         f"https://router.project-osrm.org/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=full&geometries=geojson",
         f"https://routing.openstreetmap.de/routed-car/route/v1/driving/{lon1:.6f},{lat1:.6f};{lon2:.6f},{lat2:.6f}?overview=full&geometries=geojson",
@@ -355,7 +382,7 @@ def get_road_route_full(
                     "Accept": "application/json",
                 },
             )
-            with urllib.request.urlopen(req, timeout=4.0) as resp:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
                 if resp.status == 200:
                     raw_data = resp.read().decode("utf-8")
                     data = json.loads(raw_data)
@@ -366,43 +393,38 @@ def get_road_route_full(
                         geometry = primary_route.get("geometry", {})
                         geometry_coords = geometry.get("coordinates", []) if isinstance(geometry, dict) else []
 
-                        # Validate distance is non-negative and finite
                         if math.isfinite(distance_meters) and distance_meters >= 0.0:
                             distance_km = round(distance_meters / 1000.0, 2)
                             duration_min = round(max(0.0, duration_seconds) / 60.0, 1)
                             duration_text = format_duration(duration_min)
-
-                            # Store in cache (prune if exceeds max entries)
-                            if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
-                                cutoff = now - _CACHE_TTL_SECONDS
-                                expired = [k for k, v in _ROUTING_CACHE.items() if v[0] < cutoff]
-                                for k in expired:
-                                    _ROUTING_CACHE.pop(k, None)
-                                if len(_ROUTING_CACHE) >= _MAX_CACHE_ENTRIES:
-                                    oldest = sorted(_ROUTING_CACHE.keys(), key=lambda k: _ROUTING_CACHE[k][0])
-                                    for k in oldest[: len(oldest) // 5]:
-                                        _ROUTING_CACHE.pop(k, None)
-
-                            _ROUTING_CACHE[cache_key] = (now, distance_km, duration_min, duration_text, "road", geometry_coords)
-                            return distance_km, duration_min, duration_text, "road", geometry_coords
+                            _store_cache(distance_km, duration_min, duration_text, "road", geometry_coords, "osrm")
+                            return distance_km, duration_min, duration_text, "road", geometry_coords, "osrm"
         except Exception as exc:
             logging.debug("OSRM routing endpoint %s error: %s", url, exc)
             continue
 
-    # Fallback to straight-line spherical distance with estimated duration
-    straight_dist = haversine_distance(lat1, lon1, lat2, lon2)
-    est_duration_min = round(max(1.0, (straight_dist / 45.0) * 60.0), 1)
-    est_duration_text = format_duration(est_duration_min)
-    return straight_dist, est_duration_min, est_duration_text, "straight_line", None
+    # 3. Strict unavailability: never disguise Haversine as road distance
+    return None, None, "Unavailable", "unavailable", None, "unavailable"
+
+
+def get_road_route_full(
+    lat1: float, lon1: float, lat2: float, lon2: float
+) -> Tuple[Optional[float], Optional[float], Optional[str], str, Optional[List[List[float]]]]:
+    """
+    Calculate actual driving/road distance between two points.
+    Returns (distance_km, duration_min, duration_text, route_type, geometry_coordinates).
+    """
+    dist, dur, text, rtype, geom, _src = get_road_route_with_source(lat1, lon1, lat2, lon2)
+    return dist, dur, text, rtype, geom
 
 
 def get_road_distance(
     lat1: float, lon1: float, lat2: float, lon2: float
-) -> Tuple[float, Optional[float], Optional[str], str]:
+) -> Tuple[Optional[float], Optional[float], Optional[str], str]:
     """
     Backward-compatible wrapper returning (distance_km, duration_min, duration_text, route_type).
     """
-    dist, dur, text, rtype, _ = get_road_route_full(lat1, lon1, lat2, lon2)
+    dist, dur, text, rtype, _, _ = get_road_route_with_source(lat1, lon1, lat2, lon2)
     return dist, dur, text, rtype
 
 
@@ -451,7 +473,7 @@ def calculate_distance(payload: DistanceRequest):
             payload.destination_longitude,
         )
 
-        distance_km, duration_min, duration_text, route_type, geometry_coords = get_road_route_full(
+        distance_km, duration_min, duration_text, route_type, geometry_coords, calc_source = get_road_route_with_source(
             payload.current_latitude,
             payload.current_longitude,
             payload.destination_latitude,
@@ -459,17 +481,15 @@ def calculate_distance(payload: DistanceRequest):
         )
 
         # STRICT ALARM REQUIREMENT: Only verified road route distance can satisfy the alarm threshold.
-        # Unverified straight-line fallback distance must NEVER trigger an alarm!
-        is_verified_road = (route_type == "road")
-        is_alert = is_verified_road and (distance_km <= payload.alert_distance)
-        calc_source = "osrm" if is_verified_road else "haversine_fallback"
+        # Unavailable / unverified distances must NEVER trigger an alarm!
+        is_verified_road = (route_type == "road") and (distance_km is not None)
+        is_alert = bool(is_verified_road and (distance_km <= payload.alert_distance))
 
-        time_part = f" (~{duration_text})" if duration_text else ""
-        route_label = "road driving distance" if route_type == "road" else "straight-line"
+        time_part = f" (~{duration_text})" if (is_verified_road and duration_text) else ""
 
         # Calculate travelled distance using accumulated consecutive movement or starting coordinates
         travelled_km = 0.0
-        initial_total_km = distance_km
+        initial_total_km: Optional[float] = distance_km if is_verified_road else None
         progress_pct = 0.0
 
         if payload.accumulated_travelled_km is not None and payload.accumulated_travelled_km >= 0.0:
@@ -486,31 +506,44 @@ def calculate_distance(payload: DistanceRequest):
                 if 0.008 <= step <= 0.35:
                     travelled_km = round(travelled_km + step, 2)
             if payload.start_latitude is not None and payload.start_longitude is not None:
-                initial_total_km, _, _, _ = get_road_distance(
+                start_road_km, _, _, start_rtype = get_road_distance(
                     payload.start_latitude,
                     payload.start_longitude,
                     payload.destination_latitude,
                     payload.destination_longitude,
                 )
-            initial_total_km = max(initial_total_km, travelled_km + distance_km)
-            if initial_total_km > 0:
+                if start_rtype == "road" and start_road_km is not None:
+                    initial_total_km = start_road_km
+            if distance_km is not None:
+                initial_total_km = max(initial_total_km or 0.0, travelled_km + distance_km)
+            if initial_total_km and initial_total_km > 0:
                 progress_pct = round(
                     min(100.0, max(0.0, (travelled_km / initial_total_km) * 100.0)), 1
                 )
         elif payload.start_latitude is not None and payload.start_longitude is not None:
-            travelled_km, _, _, _ = get_road_distance(
+            t_km, _, _, t_rtype = get_road_distance(
                 payload.start_latitude,
                 payload.start_longitude,
                 payload.current_latitude,
                 payload.current_longitude,
             )
-            initial_total_km, _, _, _ = get_road_distance(
+            travelled_km = t_km if (t_rtype == "road" and t_km is not None) else haversine_distance(
+                payload.start_latitude,
+                payload.start_longitude,
+                payload.current_latitude,
+                payload.current_longitude,
+            )
+            i_km, _, _, i_rtype = get_road_distance(
                 payload.start_latitude,
                 payload.start_longitude,
                 payload.destination_latitude,
                 payload.destination_longitude,
             )
-            if initial_total_km > 0:
+            if i_rtype == "road" and i_km is not None:
+                initial_total_km = i_km
+            elif distance_km is not None:
+                initial_total_km = travelled_km + distance_km
+            if initial_total_km and initial_total_km > 0:
                 progress_pct = round(
                     min(100.0, max(0.0, (travelled_km / initial_total_km) * 100.0)), 1
                 )
@@ -520,17 +553,16 @@ def calculate_distance(payload: DistanceRequest):
                 f"WAKE UP! Your destination is approximately {distance_km} km away{time_part} "
                 f"(alert threshold: {payload.alert_distance} km). Get ready to get down!"
             )
+        elif is_verified_road:
+            message = (
+                f"On the way. You are {distance_km} km (road driving distance){time_part} from destination. "
+                f"Alarm will trigger at {payload.alert_distance} km."
+            )
         else:
-            if route_type == "road":
-                message = (
-                    f"On the way. You are {distance_km} km (road driving distance){time_part} from destination. "
-                    f"Alarm will trigger at {payload.alert_distance} km."
-                )
-            else:
-                message = (
-                    f"On the way. You are {distance_km} km (direct straight-line distance; road routing unavailable){time_part} from destination. "
-                    f"Alarm will trigger at {payload.alert_distance} km."
-                )
+            message = (
+                f"Road distance unavailable. Offline graph and online routing unreachable. "
+                f"Straight-line reference: {straight_km} km. Alarm paused at {payload.alert_distance} km."
+            )
 
         cum_rem = compute_cumulative_remaining(geometry_coords) if geometry_coords else None
         route_meta = {
@@ -538,10 +570,11 @@ def calculate_distance(payload: DistanceRequest):
             "total_distance_km": distance_km,
             "total_duration_min": duration_min,
             "route_type": route_type,
+            "calculation_source": calc_source,
             "cached_at": time.time(),
         }
 
-        return DistanceResponse(
+        resp = DistanceResponse(
             distance_km=distance_km,
             road_distance_km=distance_km if is_verified_road else None,
             alert=is_alert,
@@ -565,13 +598,83 @@ def calculate_distance(payload: DistanceRequest):
             route_metadata=route_meta,
         )
 
+        # Persist active trip state if trip_id is supplied (or during active updates)
+        if payload.trip_id:
+            _store_active_trip_state(
+                payload.trip_id,
+                payload.current_latitude,
+                payload.current_longitude,
+                payload.accuracy,
+                payload.timestamp,
+                resp,
+            )
+
+        return resp
+
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Failed to calculate distance: {str(exc)}"
         )
 
 
-_ACTIVE_TRIP_STATE = {}
+_ACTIVE_TRIP_STATE: Dict[str, Dict[str, Any]] = {}
+ACTIVE_TRIP_FILE = os.path.join(os.path.dirname(__file__), "active_trips_state.json")
+
+
+def _load_active_trip_states():
+    global _ACTIVE_TRIP_STATE
+    if os.path.isfile(ACTIVE_TRIP_FILE):
+        try:
+            with open(ACTIVE_TRIP_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                _ACTIVE_TRIP_STATE = loaded
+        except Exception:
+            pass
+
+
+def _persist_active_trip_states():
+    try:
+        tmp = ACTIVE_TRIP_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_ACTIVE_TRIP_STATE, f, indent=2)
+        os.replace(tmp, ACTIVE_TRIP_FILE)
+    except Exception as exc:
+        logging.debug("Active trip state persistence notice: %s", exc)
+
+
+def _store_active_trip_state(
+    trip_id: Optional[str],
+    lat: float,
+    lng: float,
+    accuracy: Optional[float],
+    timestamp: Optional[str],
+    resp: DistanceResponse,
+):
+    tid = trip_id or "active-trip"
+    _ACTIVE_TRIP_STATE[tid] = {
+        "trip_id": tid,
+        "last_update": time.time(),
+        "latitude": lat,
+        "longitude": lng,
+        "accuracy": accuracy,
+        "timestamp": timestamp or time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "destination_latitude": resp.destination_latitude,
+        "destination_longitude": resp.destination_longitude,
+        "distance_km": resp.distance_km,
+        "road_distance_km": resp.road_distance_km,
+        "route_type": resp.route_type,
+        "calculation_source": resp.calculation_source,
+        "is_valid": resp.is_valid,
+        "travelled_distance_km": resp.travelled_distance_km,
+        "duration_min": resp.duration_min,
+        "duration_text": resp.duration_text,
+        "alert": resp.alert,
+    }
+    _persist_active_trip_states()
+
+
+_load_active_trip_states()
 
 
 class TripLocationUpdate(BaseModel):
@@ -610,22 +713,9 @@ def update_trip_location(payload: TripLocationUpdate):
         accumulated_travelled_km=payload.accumulated_travelled_km,
         accuracy=payload.accuracy,
         timestamp=payload.timestamp,
-        trip_id=payload.trip_id,
+        trip_id=payload.trip_id or "active-trip",
     )
-    resp = calculate_distance(req)
-    _ACTIVE_TRIP_STATE[payload.trip_id or "active-trip"] = {
-        "last_update": time.time(),
-        "latitude": payload.latitude,
-        "longitude": payload.longitude,
-        "accuracy": payload.accuracy,
-        "timestamp": payload.timestamp or time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "distance_km": resp.distance_km,
-        "travelled_distance_km": resp.travelled_distance_km,
-        "duration_min": resp.duration_min,
-        "duration_text": resp.duration_text,
-        "alert": resp.alert,
-    }
-    return resp
+    return calculate_distance(req)
 
 
 @app.get("/api/trip/active-status")
@@ -637,6 +727,19 @@ def get_active_trip_status(trip_id: str = "active-trip"):
     if not status:
         return {"active": False}
     return {"active": True, **status}
+
+
+class StopTripRequest(BaseModel):
+    trip_id: Optional[str] = Field(default="active-trip")
+
+
+@app.post("/api/trip/stop")
+def stop_active_trip(payload: Optional[StopTripRequest] = None, trip_id: str = "active-trip"):
+    """Clears active real-time trip state when trip stops."""
+    tid = (payload.trip_id if payload and payload.trip_id else None) or trip_id or "active-trip"
+    removed = _ACTIVE_TRIP_STATE.pop(tid, None)
+    _persist_active_trip_states()
+    return {"stopped": True, "had_active": removed is not None, "trip_id": tid}
 
 
 class CacheRouteRequest(BaseModel):
@@ -1170,53 +1273,376 @@ def api_health():
 
 
 # -----------------------------------------------------------------------------
-# 9. Offline India Road Graph Download & Manifest Endpoints
+# 9. Offline India Road Graph Download, Selective Region Selection & Status
 # -----------------------------------------------------------------------------
 OFFLINE_GRAPH_DIR = os.path.join(_BACKEND_DIR, "offline_routing", "dist")
+_ARVG_MAGIC = b"ARVG"
+_ARVS_MAGIC = b"ARVS"
 
-@app.get("/api/offline/graph/manifest.json")
-def get_graph_manifest():
+
+def _load_manifest_dict() -> Dict[str, Any]:
     manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
-    if not os.path.exists(manifest_path):
+    if not os.path.isfile(manifest_path):
         raise HTTPException(status_code=404, detail="Manifest not found")
-    return FileResponse(manifest_path, media_type="application/json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Invalid manifest JSON: {exc}")
 
 
-@app.get("/api/offline/graph/metadata.json")
-def get_graph_metadata():
+def _verify_binary_file_quick(path: str, role: str, expected_size: int, verify_sha: bool = False, expected_sha: str = "") -> Tuple[bool, str]:
+    if not os.path.isfile(path):
+        return False, "missing_file"
+    actual_size = os.path.getsize(path)
+    if actual_size <= 0:
+        return False, "empty_file"
+    if expected_size > 0 and actual_size != expected_size:
+        return False, f"size_mismatch:{actual_size}!={expected_size}"
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(36)
+        if len(hdr) < 8:
+            return False, "truncated_header"
+        magic, ver = struct.unpack("<4sI", hdr[:8])
+        expected_magic = _ARVG_MAGIC if role == "roads" else (_ARVS_MAGIC if role == "spatial" else None)
+        if expected_magic is not None and magic != expected_magic:
+            return False, f"bad_magic:{magic!r}"
+        if ver != 2:
+            return False, f"unsupported_version:{ver}"
+    except Exception as exc:
+        return False, f"read_error:{exc}"
+    if verify_sha and expected_sha:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1048576)
+                if not chunk:
+                    break
+                h.update(chunk)
+        if h.hexdigest().lower() != expected_sha.lower():
+            return False, "sha256_mismatch"
+    return True, "ok"
+
+
+def _point_in_pack_bbox(lat: float, lng: float, bbox: Dict[str, Any], pad: float = 0.05) -> bool:
+    try:
+        return (
+            float(bbox["min_lat"]) - pad <= lat <= float(bbox["max_lat"]) + pad
+            and float(bbox["min_lng"]) - pad <= lng <= float(bbox["max_lng"]) + pad
+        )
+    except Exception:
+        return False
+
+
+def _select_pack_ids_for_coordinates(
+    manifest: Dict[str, Any],
+    lat: Optional[float],
+    lng: Optional[float],
+    dest_lat: Optional[float],
+    dest_lng: Optional[float],
+    include_backbone: bool = True,
+) -> List[str]:
+    packs = manifest.get("packs", [])
+    selected: List[str] = []
+    if include_backbone:
+        for p in packs:
+            if p.get("is_backbone") and p.get("pack_id") not in selected:
+                selected.append(p["pack_id"])
+
+    def _add_best_regional(pt_lat: Optional[float], pt_lng: Optional[float]):
+        if pt_lat is None or pt_lng is None:
+            return
+        matches = []
+        for p in packs:
+            if p.get("is_backbone"):
+                continue
+            bbox = p.get("bbox") or {}
+            if _point_in_pack_bbox(pt_lat, pt_lng, bbox):
+                area = max(0.01, (float(bbox["max_lat"]) - float(bbox["min_lat"])) * (float(bbox["max_lng"]) - float(bbox["min_lng"])))
+                matches.append((area, p["pack_id"]))
+        matches.sort(key=lambda x: x[0])
+        if matches and matches[0][1] not in selected:
+            selected.append(matches[0][1])
+
+    _add_best_regional(lat, lng)
+    _add_best_regional(dest_lat, dest_lng)
+
+    if not selected:
+        for pid in manifest.get("default_pack_ids", []):
+            if pid not in selected:
+                selected.append(pid)
+    return selected
+
+
+def _allowed_graph_filenames(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    allowed: Dict[str, Dict[str, Any]] = {}
+    for fobj in manifest.get("files", []):
+        name = os.path.basename(str(fobj.get("name", "")))
+        if name:
+            allowed[name] = fobj
+    for p in manifest.get("packs", []):
+        for fobj in p.get("files", []):
+            name = os.path.basename(str(fobj.get("name", "")))
+            if name:
+                allowed[name] = fobj
+    return allowed
+
+
+@app.api_route("/api/offline/graph/manifest", methods=["GET", "HEAD"])
+@app.api_route("/api/offline/graph/manifest.json", methods=["GET", "HEAD"])
+def get_graph_manifest(
+    request: Request,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    dest_lat: Optional[float] = None,
+    dest_lng: Optional[float] = None,
+    pack_ids: Optional[str] = None,
+):
+    manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        raise HTTPException(status_code=404, detail="Manifest not found")
+    if request.method == "HEAD":
+        size = os.path.getsize(manifest_path)
+        return Response(
+            status_code=200,
+            media_type="application/json",
+            headers={"Content-Length": str(size), "Accept-Ranges": "bytes"},
+        )
+    if lat is None and lng is None and dest_lat is None and dest_lng is None and not pack_ids:
+        return FileResponse(manifest_path, media_type="application/json")
+
+    manifest = _load_manifest_dict()
+    if pack_ids:
+        requested = [x.strip() for x in pack_ids.split(",") if x.strip()]
+    else:
+        requested = _select_pack_ids_for_coordinates(manifest, lat, lng, dest_lat, dest_lng)
+    filtered_packs = [p for p in manifest.get("packs", []) if p.get("pack_id") in requested]
+    filtered_files = []
+    for p in filtered_packs:
+        filtered_files.extend(p.get("files", []))
+    out = dict(manifest)
+    out["selected_pack_ids"] = requested
+    out["packs"] = filtered_packs
+    out["files"] = filtered_files
+    return JSONResponse(content=out)
+
+
+@app.get("/api/offline/graph/select-packs")
+def select_regional_graph_packs(
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    dest_lat: Optional[float] = None,
+    dest_lng: Optional[float] = None,
+    include_backbone: bool = True,
+):
+    """Returns selective pack IDs needed for origin/destination coordinates to avoid downloading unused regions."""
+    manifest = _load_manifest_dict()
+    pack_ids = _select_pack_ids_for_coordinates(manifest, lat, lng, dest_lat, dest_lng, include_backbone=include_backbone)
+    pack_map = {p["pack_id"]: p for p in manifest.get("packs", [])}
+    selected_packs = []
+    total_bytes = 0
+    for pid in pack_ids:
+        p = pack_map.get(pid)
+        if not p:
+            continue
+        files_ready = all(
+            os.path.isfile(os.path.join(OFFLINE_GRAPH_DIR, str(f.get("name", ""))))
+            for f in p.get("files", [])
+        )
+        total_bytes += int(p.get("total_size_bytes", 0))
+        selected_packs.append({
+            "pack_id": pid,
+            "is_backbone": bool(p.get("is_backbone", False)),
+            "bbox": p.get("bbox"),
+            "total_size_bytes": p.get("total_size_bytes", 0),
+            "available_on_server": files_ready,
+            "files": p.get("files", []),
+        })
+    return {
+        "recommended_pack_ids": pack_ids,
+        "total_size_bytes": total_bytes,
+        "total_size_mb": round(total_bytes / (1024 * 1024), 2),
+        "packs": selected_packs,
+    }
+
+
+@app.api_route("/api/offline/graph/metadata", methods=["GET", "HEAD"])
+@app.api_route("/api/offline/graph/metadata.json", methods=["GET", "HEAD"])
+def get_graph_metadata(request: Request):
     meta_path = os.path.join(OFFLINE_GRAPH_DIR, "metadata.json")
-    if not os.path.exists(meta_path):
+    if not os.path.isfile(meta_path):
         raise HTTPException(status_code=404, detail="Metadata not found")
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="application/json",
+            headers={"Content-Length": str(os.path.getsize(meta_path)), "Accept-Ranges": "bytes"},
+        )
     return FileResponse(meta_path, media_type="application/json")
 
 
-@app.get("/api/offline/graph/india_roads.bin")
-def download_roads_bin():
-    roads_path = os.path.join(OFFLINE_GRAPH_DIR, "india_roads.bin")
-    if not os.path.exists(roads_path):
-        raise HTTPException(status_code=404, detail="india_roads.bin not found")
-    return FileResponse(roads_path, media_type="application/octet-stream", filename="india_roads.bin")
-
-
-@app.get("/api/offline/graph/india_spatial_index.bin")
-def download_spatial_bin():
-    spatial_path = os.path.join(OFFLINE_GRAPH_DIR, "india_spatial_index.bin")
-    if not os.path.exists(spatial_path):
-        raise HTTPException(status_code=404, detail="india_spatial_index.bin not found")
-    return FileResponse(spatial_path, media_type="application/octet-stream", filename="india_spatial_index.bin")
-
-
 @app.get("/api/offline/graph/status")
-def get_graph_package_status():
+def get_graph_package_status(verify_sha256: bool = Query(default=False, description="Perform full SHA-256 hash verification of binary packs")):
+    """
+    Validates actual installed binary graph files on disk against manifest.json
+    (existence, exact byte size, ARVG/ARVS v2 headers, and optional SHA-256).
+    """
     manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
-    if not os.path.exists(manifest_path):
-        return {"ready": False, "status": "not_built"}
+    if not os.path.isfile(manifest_path):
+        return {
+            "ready": False,
+            "status": "not_built",
+            "installed_packs": [],
+            "missing_packs": [],
+            "corrupt_packs": [],
+            "router_loaded": bool(_OFFLINE_ROUTER and getattr(_OFFLINE_ROUTER, "is_loaded", False)),
+        }
     try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
-        return {"ready": True, "status": "ready", "manifest": manifest}
+        manifest = _load_manifest_dict()
+        packs = manifest.get("packs", [])
+        default_ids = set(manifest.get("default_pack_ids", []))
+        installed_packs: List[str] = []
+        missing_packs: List[str] = []
+        corrupt_packs: List[str] = []
+        pack_details: Dict[str, Any] = {}
+
+        for p in packs:
+            pid = p.get("pack_id", "")
+            files = p.get("files", [])
+            if not pid or len(files) < 2:
+                continue
+            pack_ok = True
+            pack_missing = False
+            file_errors: Dict[str, str] = {}
+            for fo in files:
+                fname = os.path.basename(str(fo.get("name", "")))
+                fpath = os.path.join(OFFLINE_GRAPH_DIR, fname)
+                role = fo.get("role", "")
+                exp_sz = int(fo.get("size_bytes", 0))
+                exp_sha = str(fo.get("sha256", ""))
+                ok, reason = _verify_binary_file_quick(fpath, role, exp_sz, verify_sha=verify_sha256, expected_sha=exp_sha)
+                if not ok:
+                    pack_ok = False
+                    if reason == "missing_file":
+                        pack_missing = True
+                    file_errors[fname] = reason
+            if pack_ok:
+                installed_packs.append(pid)
+                pack_details[pid] = {"status": "installed", "is_backbone": bool(p.get("is_backbone", False))}
+            elif pack_missing and not any(v != "missing_file" for v in file_errors.values()):
+                missing_packs.append(pid)
+                pack_details[pid] = {"status": "missing", "errors": file_errors}
+            else:
+                corrupt_packs.append(pid)
+                pack_details[pid] = {"status": "corrupt", "errors": file_errors}
+
+        defaults_ok = bool(installed_packs) and all(d in installed_packs for d in default_ids)
+        router_loaded = bool(_OFFLINE_ROUTER and getattr(_OFFLINE_ROUTER, "is_loaded", False))
+        return {
+            "ready": defaults_ok,
+            "default_packs_ready": defaults_ok,
+            "status": "ready" if defaults_ok else ("incomplete" if installed_packs else "missing_binaries"),
+            "graph_version": manifest.get("graph_version"),
+            "format_version": manifest.get("format_version"),
+            "installed_packs": installed_packs,
+            "missing_packs": missing_packs,
+            "corrupt_packs": corrupt_packs,
+            "pack_details": pack_details,
+            "router_loaded": router_loaded,
+            "router_packs": list(_OFFLINE_ROUTER.packs.keys()) if router_loaded else [],
+            "manifest": manifest,
+        }
     except Exception as e:
-        return {"ready": False, "error": str(e)}
+        return {"ready": False, "status": "error", "error": str(e)}
+
+
+def _stream_file_range(file_path: str, start: int, end: int, chunk_size: int = 1048576):
+    remaining = end - start + 1
+    with open(file_path, "rb") as f:
+        f.seek(start)
+        while remaining > 0:
+            to_read = min(chunk_size, remaining)
+            data = f.read(to_read)
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
+
+
+@app.api_route("/api/offline/graph/{filename}", methods=["GET", "HEAD"])
+def download_graph_binary(filename: str, request: Request):
+    """
+    Serves any binary graph pack listed in manifest.json (with HEAD and HTTP 206 Range resume support).
+    """
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    if safe_name in ("india_roads.bin", "india_spatial_index.bin"):
+        direct_path = os.path.join(OFFLINE_GRAPH_DIR, safe_name)
+        if not os.path.isfile(direct_path):
+            raise HTTPException(status_code=404, detail=f"{safe_name} not found")
+        target_path = direct_path
+    else:
+        manifest = _load_manifest_dict()
+        allowed = _allowed_graph_filenames(manifest)
+        if safe_name not in allowed:
+            raise HTTPException(status_code=404, detail=f"{safe_name} not declared in manifest")
+        target_path = os.path.join(OFFLINE_GRAPH_DIR, safe_name)
+        if not os.path.isfile(target_path):
+            raise HTTPException(status_code=404, detail=f"{safe_name} missing on server")
+
+    file_size = os.path.getsize(target_path)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'attachment; filename="{safe_name}"',
+    }
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="application/octet-stream",
+            headers={**base_headers, "Content-Length": str(file_size)},
+        )
+
+    range_header = request.headers.get("range") or request.headers.get("Range")
+    if range_header:
+        m = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
+        if not m or (m.group(1) == "" and m.group(2) == ""):
+            raise HTTPException(status_code=416, detail="Invalid Range header", headers={"Content-Range": f"bytes */{file_size}"})
+        start_str, end_str = m.group(1), m.group(2)
+        if start_str == "":
+            # Suffix range: last N bytes
+            suffix = int(end_str)
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(start_str)
+            end = int(end_str) if end_str != "" else file_size - 1
+        if start >= file_size or start > end or end >= file_size:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+            )
+        content_len = end - start + 1
+        return StreamingResponse(
+            _stream_file_range(target_path, start, end),
+            status_code=206,
+            media_type="application/octet-stream",
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(content_len),
+            },
+        )
+
+    return StreamingResponse(
+        _stream_file_range(target_path, 0, file_size - 1),
+        status_code=200,
+        media_type="application/octet-stream",
+        headers={**base_headers, "Content-Length": str(file_size)},
+    )
 
 
 if __name__ == "__main__":

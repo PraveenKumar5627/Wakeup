@@ -51,6 +51,7 @@ public class GraphDownloadManager {
     private volatile int progressPercent = 0;
     private volatile String currentVersion = null;
     private volatile String lastStatusMessage = "Not initialized";
+    private final Set<String> installedPackIds = new LinkedHashSet<>();
 
     public static synchronized GraphDownloadManager getInstance(Context context) {
         if (sInstance == null) {
@@ -84,6 +85,21 @@ public class GraphDownloadManager {
         return lastStatusMessage;
     }
 
+    public synchronized List<String> getInstalledPackIds() {
+        return new ArrayList<>(installedPackIds);
+    }
+
+    public synchronized boolean arePacksInstalled(List<String> packIds) {
+        if (!isReady) return false;
+        if (packIds == null || packIds.isEmpty()) return true;
+        for (String pid : packIds) {
+            if (pid != null && !pid.isEmpty() && !installedPackIds.contains(pid)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Strictly verify installed manifest, SHA-256 digests, format version (v2),
      * and binary ARVG/ARVS headers + offsets before marking offline routing ready.
@@ -113,6 +129,7 @@ public class GraphDownloadManager {
                 }
 
                 int verifiedPacks = 0;
+                Set<String> verifiedPackIds = new LinkedHashSet<>();
                 if (packs != null && packs.length() > 0) {
                     for (int i = 0; i < packs.length(); i++) {
                         JSONObject po = packs.getJSONObject(i);
@@ -142,6 +159,7 @@ public class GraphDownloadManager {
                         if (!presentOnDisk) {
                             if (isReq) {
                                 isReady = false;
+                                installedPackIds.clear();
                                 lastStatusMessage = "Missing required graph pack: " + pid;
                                 return false;
                             }
@@ -156,6 +174,7 @@ public class GraphDownloadManager {
                             if (isReq) {
                                 isReady = false;
                                 currentVersion = null;
+                                installedPackIds.clear();
                                 lastStatusMessage = "Corrupt or incomplete pack '" + pid + "': " + vr.errorCode;
                                 return false;
                             }
@@ -164,6 +183,7 @@ public class GraphDownloadManager {
                             deleteQuietly(sf);
                         } else {
                             verifiedPacks++;
+                            if (!pid.isEmpty()) verifiedPackIds.add(pid);
                         }
                     }
                 } else {
@@ -191,14 +211,18 @@ public class GraphDownloadManager {
                         );
                         if (!vr.valid) {
                             isReady = false;
+                            installedPackIds.clear();
                             lastStatusMessage = vr.message;
                             return false;
                         }
                         verifiedPacks = 1;
+                        verifiedPackIds.add("default");
                     }
                 }
 
                 if (verifiedPacks > 0) {
+                    installedPackIds.clear();
+                    installedPackIds.addAll(verifiedPackIds);
                     currentVersion = manifest.optString("graph_version", "2.0");
                     progressPercent = 100;
                     isReady = true;
@@ -219,6 +243,8 @@ public class GraphDownloadManager {
                     "default", legacyRoads, "", 0L, legacySpatial, "", 0L, false
             );
             if (vr.valid) {
+                installedPackIds.clear();
+                installedPackIds.add("default");
                 currentVersion = "2.0-local";
                 progressPercent = 100;
                 isReady = true;
@@ -227,6 +253,7 @@ public class GraphDownloadManager {
             }
         }
 
+        installedPackIds.clear();
         isReady = false;
         currentVersion = null;
         return false;
@@ -234,6 +261,78 @@ public class GraphDownloadManager {
 
     public void startDownloadIfNeeded(String backendUrl, DownloadListener listener) {
         startDownloadPacks(backendUrl, null, false, listener);
+    }
+
+    public List<String> selectPackIdsForCoordinates(
+            JSONObject manifest,
+            Double lat,
+            Double lng,
+            Double destLat,
+            Double destLng) {
+        Set<String> selected = new LinkedHashSet<>();
+        if (manifest == null) return new ArrayList<>(selected);
+        JSONArray defs = manifest.optJSONArray("default_pack_ids");
+        if (defs != null) {
+            for (int i = 0; i < defs.length(); i++) {
+                String pid = defs.optString(i, "");
+                if (!pid.isEmpty()) selected.add(pid);
+            }
+        }
+        JSONArray packs = manifest.optJSONArray("packs");
+        if (packs == null) return new ArrayList<>(selected);
+        final double margin = 0.25;
+        for (int i = 0; i < packs.length(); i++) {
+            JSONObject po = packs.optJSONObject(i);
+            if (po == null) continue;
+            String pid = po.optString("pack_id", "");
+            if (pid.isEmpty()) continue;
+            if (po.optBoolean("is_backbone", false) || po.optBoolean("default_download", false)) {
+                selected.add(pid);
+                continue;
+            }
+            JSONObject bbox = po.optJSONObject("bbox");
+            if (bbox == null) continue;
+            double minLat = bbox.optDouble("min_lat", 90.0) - margin;
+            double maxLat = bbox.optDouble("max_lat", -90.0) + margin;
+            double minLng = bbox.optDouble("min_lng", 180.0) - margin;
+            double maxLng = bbox.optDouble("max_lng", -180.0) + margin;
+            boolean matchOrigin = lat != null && lng != null
+                    && lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng;
+            boolean matchDest = destLat != null && destLng != null
+                    && destLat >= minLat && destLat <= maxLat && destLng >= minLng && destLng <= maxLng;
+            if (matchOrigin || matchDest) {
+                selected.add(pid);
+            }
+        }
+        return new ArrayList<>(selected);
+    }
+
+    public void startDownloadForTrip(
+            String backendUrl,
+            Double currentLat,
+            Double currentLng,
+            Double destLat,
+            Double destLng,
+            List<String> explicitPackIds,
+            boolean forceReverify,
+            DownloadListener listener) {
+        List<String> targetIds = explicitPackIds != null ? new ArrayList<>(explicitPackIds) : null;
+        if ((targetIds == null || targetIds.isEmpty())
+                && (currentLat != null || destLat != null)) {
+            File manifestFile = new File(new File(appContext.getFilesDir(), GRAPH_DIR_NAME), MANIFEST_FILE_NAME);
+            if (manifestFile.isFile() && manifestFile.length() > 0) {
+                try {
+                    JSONObject localManifest = readJsonFile(manifestFile);
+                    targetIds = selectPackIdsForCoordinates(localManifest, currentLat, currentLng, destLat, destLng);
+                } catch (Exception ignored) {}
+            }
+        }
+        if ((targetIds == null || targetIds.isEmpty())
+                && (currentLat == null && destLat == null)) {
+            startDownloadPacks(backendUrl, null, forceReverify, listener);
+            return;
+        }
+        startDownloadPacksWithCoords(backendUrl, targetIds, currentLat, currentLng, destLat, destLng, forceReverify, listener);
     }
 
     /**
@@ -245,8 +344,23 @@ public class GraphDownloadManager {
             List<String> requestedPackIds,
             boolean forceReverify,
             DownloadListener listener) {
+        startDownloadPacksWithCoords(backendUrl, requestedPackIds, null, null, null, null, forceReverify, listener);
+    }
+
+    private void startDownloadPacksWithCoords(
+            String backendUrl,
+            List<String> requestedPackIds,
+            Double currentLat,
+            Double currentLng,
+            Double destLat,
+            Double destLng,
+            boolean forceReverify,
+            DownloadListener listener) {
         final boolean alreadyValid = checkExistingInstallation();
-        if (alreadyValid && !forceReverify && (requestedPackIds == null || requestedPackIds.isEmpty())) {
+        final boolean allRequestedReady = requestedPackIds != null
+                && !requestedPackIds.isEmpty()
+                && arePacksInstalled(requestedPackIds);
+        if (alreadyValid && !forceReverify && ((requestedPackIds == null || requestedPackIds.isEmpty()) && (currentLat == null && destLat == null) || allRequestedReady)) {
             // Still check in background if remote server offers a newer graph_version,
             // but fall back cleanly if offline.
             if (!isDownloading.compareAndSet(false, true)) {
@@ -267,11 +381,24 @@ public class GraphDownloadManager {
                     if (remoteFmt == MappedGraphPack.SUPPORTED_FORMAT_VERSION
                             && !remoteVer.isEmpty()
                             && remoteVer.equals(currentVersion)) {
-                        isDownloading.set(false);
-                        notifyComplete(listener, true, "Offline graph up to date (" + currentVersion + ")");
+                        List<String> resolvedIds = requestedPackIds;
+                        if ((resolvedIds == null || resolvedIds.isEmpty()) && (currentLat != null || destLat != null)) {
+                            resolvedIds = selectPackIdsForCoordinates(remoteManifest, currentLat, currentLng, destLat, destLng);
+                        }
+                        if (resolvedIds == null || resolvedIds.isEmpty() || arePacksInstalled(resolvedIds)) {
+                            isDownloading.set(false);
+                            notifyComplete(listener, true, "Offline graph up to date (" + currentVersion + ")");
+                            return;
+                        }
+                        performStagedDownload(resolvedBase, remoteManifest, resolvedIds, listener);
                         return;
                     }
-                    performStagedDownload(resolvedBase, remoteManifest, null, listener);
+                    List<String> upgradeIds = (requestedPackIds != null && !requestedPackIds.isEmpty())
+                            ? requestedPackIds
+                            : ((currentLat != null || destLat != null)
+                                    ? selectPackIdsForCoordinates(remoteManifest, currentLat, currentLng, destLat, destLng)
+                                    : null);
+                    performStagedDownload(resolvedBase, remoteManifest, upgradeIds, listener);
                 } catch (Exception e) {
                     Log.w(TAG, "Background version check skipped while online check failed: " + e.getMessage());
                     isDownloading.set(false);
@@ -301,7 +428,12 @@ public class GraphDownloadManager {
                 }
                 String remoteManifestStr = httpGetText(resolvedBase + "/api/offline/graph/manifest");
                 JSONObject remoteManifest = new JSONObject(remoteManifestStr);
-                performStagedDownload(resolvedBase, remoteManifest, requestedPackIds, listener);
+                List<String> effectivePackIds = requestedPackIds;
+                if ((effectivePackIds == null || effectivePackIds.isEmpty())
+                        && (currentLat != null || destLat != null)) {
+                    effectivePackIds = selectPackIdsForCoordinates(remoteManifest, currentLat, currentLng, destLat, destLng);
+                }
+                performStagedDownload(resolvedBase, remoteManifest, effectivePackIds, listener);
             } catch (Exception e) {
                 Log.e(TAG, "Graph download failed", e);
                 isDownloading.set(false);

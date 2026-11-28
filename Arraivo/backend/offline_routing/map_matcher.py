@@ -256,7 +256,11 @@ class GpsMapMatcher:
                 reason=f"Coordinate ({lat:.5f}, {lng:.5f}) outside loaded graph bounds",
             )
 
-        search_limit = min(self.max_snap_radius_m, max_radius_m or self.max_snap_radius_m)
+        search_limit = (
+            min(2500.0, float(max_radius_m))
+            if (max_radius_m is not None and max_radius_m > 0.0)
+            else self.max_snap_radius_m
+        )
         radii = [search_limit] if search_limit <= 150.0 else [min(150.0, search_limit), search_limit]
         raw_edges: Sequence[Any] = []
         used_limit = search_limit

@@ -12,7 +12,9 @@ export default function AlarmAlertScreen({
   const destName = destination?.name || 'Coimbatore';
   const destCity = destination?.city || 'Tamil Nadu';
   const displayDist =
-    remainingDistanceKm !== null ? remainingDistanceKm.toFixed(1) : '2';
+    remainingDistanceKm !== null && Number.isFinite(Number(remainingDistanceKm))
+      ? Number(remainingDistanceKm).toFixed(1)
+      : '--';
 
   return (
     <div className="screen-container screen-alarm-alert">

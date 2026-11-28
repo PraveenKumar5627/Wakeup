@@ -621,6 +621,7 @@ public class TripTrackingService extends Service {
                 enterForeground("Arraivo: " + (destName != null ? destName : "Trip Active"), restoreMsg);
                 acquireWakeLock();
                 startNativeLocationUpdates();
+                updateSnapshotAndNotification();
                 if (hasAlarmTriggered && !isSnoozed && !isAlarmSilenced) {
                     if (!AlarmPlayer.getInstance(getApplicationContext()).isPlaying()) {
                         String tone = AlarmPlayer.getSavedTone(getApplicationContext());
@@ -744,8 +745,12 @@ public class TripTrackingService extends Service {
                 // Schedule restart in 2 seconds — Android will restart the service via START_STICKY,
                 // but AlarmManager ensures it even when START_STICKY is delayed on kill-heavy ROMs.
                 long triggerAtMs = System.currentTimeMillis() + 2000L;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarmManager.canScheduleExactAlarms()) {
-                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (alarmManager.canScheduleExactAlarms()) {
+                        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
+                    } else {
+                        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
+                    }
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent);
                 } else {
@@ -886,7 +891,21 @@ public class TripTrackingService extends Service {
                     : PendingIntent.FLAG_UPDATE_CURRENT
             );
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (alarmManager.canScheduleExactAlarms()) {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMillis,
+                        pendingIntent
+                    );
+                } else {
+                    alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMillis,
+                        pendingIntent
+                    );
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     triggerAtMillis,
@@ -1406,6 +1425,7 @@ public class TripTrackingService extends Service {
                     if (prevValidLat != null) jsonRequest.put("previous_latitude", prevValidLat);
                     if (prevValidLng != null) jsonRequest.put("previous_longitude", prevValidLng);
                     jsonRequest.put("accuracy", curAccuracy);
+                    jsonRequest.put("trip_id", "active-trip");
 
                     byte[] postBytes = jsonRequest.toString().getBytes(StandardCharsets.UTF_8);
                     conn = (HttpURLConnection) new URL(endpoint).openConnection();

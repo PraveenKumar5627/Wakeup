@@ -8,6 +8,7 @@ import android.location.LocationManager;
 import android.net.Uri;
 import android.provider.Settings;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -383,6 +384,11 @@ public class LocationEnablerPlugin extends Plugin {
             ret.put("progress", manager.getProgressPercent());
             ret.put("version", manager.getCurrentVersion());
             ret.put("statusMessage", manager.getLastStatusMessage());
+            JSArray installedArr = new JSArray();
+            for (String pid : manager.getInstalledPackIds()) {
+                installedArr.put(pid);
+            }
+            ret.put("installedPacks", installedArr);
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Could not get graph status: " + e.getMessage());
@@ -393,8 +399,34 @@ public class LocationEnablerPlugin extends Plugin {
     public void downloadGraph(PluginCall call) {
         try {
             String backendUrl = call.getString("backendUrl", "http://10.0.2.2:8000");
+            Double currentLat = call.getDouble("currentLat");
+            Double currentLng = call.getDouble("currentLng");
+            Double destLat = call.getDouble("destLat");
+            Double destLng = call.getDouble("destLng");
+            boolean forceReverify = Boolean.TRUE.equals(call.getBoolean("forceReverify", false));
+
+            java.util.List<String> explicitPackIds = null;
+            JSArray packIdsJson = call.getArray("packIds");
+            if (packIdsJson != null && packIdsJson.length() > 0) {
+                explicitPackIds = new java.util.ArrayList<>();
+                for (int i = 0; i < packIdsJson.length(); i++) {
+                    String pid = packIdsJson.optString(i, "");
+                    if (!pid.isEmpty()) {
+                        explicitPackIds.add(pid);
+                    }
+                }
+            }
+
             GraphDownloadManager manager = GraphDownloadManager.getInstance(getContext());
-            manager.startDownloadIfNeeded(backendUrl, new GraphDownloadManager.DownloadListener() {
+            manager.startDownloadForTrip(
+                    backendUrl,
+                    currentLat,
+                    currentLng,
+                    destLat,
+                    destLng,
+                    explicitPackIds,
+                    forceReverify,
+                    new GraphDownloadManager.DownloadListener() {
                 @Override
                 public void onProgress(int progressPercent, long downloadedBytes, long totalBytes) {
                     JSObject event = new JSObject();
@@ -410,6 +442,11 @@ public class LocationEnablerPlugin extends Plugin {
                     event.put("success", success);
                     event.put("message", message);
                     event.put("isReady", manager.isReady());
+                    JSArray installedArr = new JSArray();
+                    for (String pid : manager.getInstalledPackIds()) {
+                        installedArr.put(pid);
+                    }
+                    event.put("installedPacks", installedArr);
                     notifyListeners("onGraphDownloadComplete", event);
                 }
             });

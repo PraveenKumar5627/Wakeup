@@ -287,7 +287,7 @@ public final class GpsMapMatcher {
         }
 
         double searchLimit = maxRadiusOverrideM > 0
-                ? Math.min(maxSnapRadiusM, maxRadiusOverrideM)
+                ? Math.min(2500.0, maxRadiusOverrideM)
                 : maxSnapRadiusM;
         double[] radii = (searchLimit <= 150.0)
                 ? new double[]{searchLimit}

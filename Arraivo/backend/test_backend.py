@@ -29,10 +29,10 @@ def test_haversine_known_locations():
 def test_road_distance_known_route():
     """
     Test road driving distance between Chennai Central and Egmore.
-    Road distance is ~3.1 to 3.3 km, route_type must be 'road'.
+    Offline A* / OSRM road distance is ~2.1 to 3.4 km, route_type must be 'road'.
     """
     dist, duration, dur_text, route_type = get_road_distance(13.0827, 80.2707, 13.0784, 80.2608)
-    assert 2.5 <= dist <= 4.0
+    assert dist is not None and 1.8 <= dist <= 4.0
     assert route_type == "road"
 
 
@@ -399,6 +399,148 @@ def test_distance_non_negative_and_valid():
     assert data["travelled_distance_km"] >= 0.0
     assert not math.isnan(data["distance_km"])
     assert not math.isnan(data["travelled_distance_km"])
+
+
+def test_offline_graph_manifest_and_selective_packs():
+    """Verify GET/HEAD manifest endpoints, selective coordinate filtering, and real status check."""
+    head_res = client.head("/api/offline/graph/manifest")
+    assert head_res.status_code == 200
+    assert int(head_res.headers.get("content-length", "0")) > 100
+
+    res = client.get("/api/offline/graph/manifest")
+    assert res.status_code == 200
+    manifest = res.json()
+    assert manifest["format_version"] == 2
+    assert manifest["default_pack_ids"] == ["india_backbone"]
+    pack_ids = [p["pack_id"] for p in manifest["packs"]]
+    assert "india_backbone" in pack_ids
+    assert "south_tn_kl" in pack_ids
+    assert "north_east" in pack_ids
+
+    # Selective download for Chennai -> Coimbatore includes india_backbone + south_tn_kl only
+    sel_tn = client.get("/api/offline/graph/select-packs?lat=13.0827&lng=80.2707&dest_lat=11.0168&dest_lng=76.9558").json()
+    assert set(sel_tn["recommended_pack_ids"]) == {"india_backbone", "south_tn_kl"}
+
+    # Selective download for Delhi -> Agra (no regional detailed pack built) returns only india_backbone
+    sel_north = client.get("/api/offline/graph/select-packs?lat=28.6139&lng=77.2090&dest_lat=27.1767&dest_lng=78.0081").json()
+    assert sel_north["recommended_pack_ids"] == ["india_backbone"]
+
+    status = client.get("/api/offline/graph/status").json()
+    assert status["ready"] is True
+    assert status["router_loaded"] is True
+    assert "india_backbone" in status["installed_packs"]
+    assert status["corrupt_packs"] == []
+
+
+def test_offline_graph_binary_range_resume():
+    """Verify HEAD, 206 Partial Content byte-range resume, 416 handling, and 404 guard on graph binaries."""
+    head_res = client.head("/api/offline/graph/india_backbone_roads.bin")
+    assert head_res.status_code == 200
+    total_size = int(head_res.headers["content-length"])
+    assert total_size > 1_000_000
+
+    r1 = client.get("/api/offline/graph/india_backbone_roads.bin", headers={"Range": "bytes=0-31"})
+    assert r1.status_code == 206
+    assert r1.headers["content-range"] == f"bytes 0-31/{total_size}"
+    assert r1.content[:4] == b"ARVG"
+    assert len(r1.content) == 32
+
+    r2 = client.get("/api/offline/graph/india_backbone_roads.bin", headers={"Range": "bytes=32-63"})
+    assert r2.status_code == 206
+    assert len(r2.content) == 32
+
+    r_bad = client.get("/api/offline/graph/india_backbone_roads.bin", headers={"Range": f"bytes={total_size + 100}-"})
+    assert r_bad.status_code == 416
+
+    r_missing = client.get("/api/offline/graph/nonexistent_pack.bin")
+    assert r_missing.status_code == 404
+
+
+def test_offline_ocean_never_falls_back_to_haversine_alarm():
+    """Unroutable ocean coordinates must return unavailable distance_km=None and alert=False."""
+    res = client.post(
+        "/calculate-distance",
+        json={
+            "current_latitude": 0.0,
+            "current_longitude": 0.0,
+            "destination_latitude": 0.01,
+            "destination_longitude": 0.01,
+            "alert_distance": 5.0,
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["distance_km"] is None
+    assert data["road_distance_km"] is None
+    assert data["alert"] is False
+    assert data["is_valid"] is False
+    assert data["route_type"] == "unavailable"
+
+
+def test_offline_airport_and_interzone_routes():
+    """Verify Chennai Central -> Airport and Mumbai -> Pune compute offline road routes without straight-line fallback."""
+    airport_res = client.post(
+        "/calculate-distance",
+        json={
+            "current_latitude": 13.0827,
+            "current_longitude": 80.2707,
+            "destination_latitude": 12.9941,
+            "destination_longitude": 80.1709,
+            "alert_distance": 3.0,
+        },
+    )
+    assert airport_res.status_code == 200
+    ap = airport_res.json()
+    assert ap["is_valid"] is True
+    assert ap["route_type"] == "road"
+    assert ap["distance_km"] is not None and 15.0 <= ap["distance_km"] <= 28.0
+
+    mumbai_pune = client.post(
+        "/calculate-distance",
+        json={
+            "current_latitude": 19.0760,
+            "current_longitude": 72.8777,
+            "destination_latitude": 18.5204,
+            "destination_longitude": 73.8567,
+            "alert_distance": 5.0,
+        },
+    )
+    assert mumbai_pune.status_code == 200
+    mp = mumbai_pune.json()
+    assert mp["is_valid"] is True
+    assert mp["distance_km"] is not None and 120.0 <= mp["distance_km"] <= 180.0
+
+
+def test_active_trip_lifecycle_and_persistence():
+    """Verify /api/trip/update-location -> /active-status -> /stop lifecycle."""
+    tid = "pytest-trip-sync"
+    up = client.post(
+        "/api/trip/update-location",
+        json={
+            "trip_id": tid,
+            "latitude": 13.0827,
+            "longitude": 80.2707,
+            "destination_latitude": 13.0784,
+            "destination_longitude": 80.2608,
+            "alert_distance": 5.0,
+            "accuracy": 8.0,
+        },
+    )
+    assert up.status_code == 200
+    assert up.json()["alert"] is True
+
+    st = client.get(f"/api/trip/active-status?trip_id={tid}").json()
+    assert st["active"] is True
+    assert st["trip_id"] == tid
+    assert st["alert"] is True
+
+    stop = client.post("/api/trip/stop", json={"trip_id": tid}).json()
+    assert stop["stopped"] is True
+    assert stop["had_active"] is True
+
+    st_after = client.get(f"/api/trip/active-status?trip_id={tid}").json()
+    assert st_after["active"] is False
+
 
 
 

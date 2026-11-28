@@ -13,23 +13,42 @@ import json
 from typing import Set, Dict, List, Tuple
 
 import osmium
-from graph_format import (
-    GraphData,
-    serialize_roads_bin,
-    build_and_serialize_spatial_index,
-    generate_manifest_and_metadata,
-    HIGHWAY_NAME_TO_TYPE,
-    HW_OTHER,
-    HW_MOTORWAY,
-    HW_TRUNK,
-    HW_PRIMARY,
-    HW_SECONDARY,
-    HW_TERTIARY,
-    ONEWAY_NO,
-    ONEWAY_FORWARD,
-    ONEWAY_REVERSE,
-    haversine_m
-)
+try:
+    from .graph_format import (
+        GraphData,
+        serialize_roads_bin,
+        build_and_serialize_spatial_index,
+        generate_manifest_and_metadata,
+        HIGHWAY_NAME_TO_TYPE,
+        HW_OTHER,
+        HW_MOTORWAY,
+        HW_TRUNK,
+        HW_PRIMARY,
+        HW_SECONDARY,
+        HW_TERTIARY,
+        ONEWAY_NO,
+        ONEWAY_FORWARD,
+        ONEWAY_REVERSE,
+        haversine_m
+    )
+except ImportError:
+    from graph_format import (
+        GraphData,
+        serialize_roads_bin,
+        build_and_serialize_spatial_index,
+        generate_manifest_and_metadata,
+        HIGHWAY_NAME_TO_TYPE,
+        HW_OTHER,
+        HW_MOTORWAY,
+        HW_TRUNK,
+        HW_PRIMARY,
+        HW_SECONDARY,
+        HW_TERTIARY,
+        ONEWAY_NO,
+        ONEWAY_FORWARD,
+        ONEWAY_REVERSE,
+        haversine_m
+    )
 
 DEFAULT_SPEEDS = {
     "motorway": 100,

@@ -233,6 +233,29 @@ public final class RoadPathfinder {
             double destLng,
             float bearingDeg,
             boolean useDijkstraReference) {
+        return findShortestRoute(
+                pack,
+                matcher,
+                originLat,
+                originLng,
+                destLat,
+                destLng,
+                bearingDeg,
+                useDijkstraReference,
+                DEFAULT_SNAP_RADIUS_M
+        );
+    }
+
+    public static RouteResult findShortestRoute(
+            MappedGraphPack pack,
+            GpsMapMatcher matcher,
+            double originLat,
+            double originLng,
+            double destLat,
+            double destLng,
+            float bearingDeg,
+            boolean useDijkstraReference,
+            double maxSnapRadiusOverrideM) {
         if (pack == null || pack.isClosed()) {
             return RouteResult.failure("", "graph_not_loaded", 0);
         }
@@ -244,13 +267,14 @@ public final class RoadPathfinder {
             return RouteResult.failure(pack.packId, "out_of_coverage", 0);
         }
 
+        double effectiveSnapM = maxSnapRadiusOverrideM > 0 ? maxSnapRadiusOverrideM : DEFAULT_SNAP_RADIUS_M;
         GpsMapMatcher activeMatcher = matcher != null
                 ? matcher
-                : new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, DEFAULT_SNAP_RADIUS_M);
+                : new GpsMapMatcher(GpsMapMatcher.DEFAULT_MAX_ACCURACY_M, effectiveSnapM);
 
         GpsMapMatcher.MatchResult startMatch = activeMatcher.match(
                 pack, originLat, originLng, 15f, bearingDeg, Float.isNaN(bearingDeg) ? 0f : 10f,
-                0L, null, DEFAULT_SNAP_RADIUS_M, 8
+                0L, null, effectiveSnapM, 8
         );
         if (!startMatch.valid || startMatch.candidates.isEmpty()) {
             return RouteResult.failure(pack.packId, "start_" + startMatch.status.wireValue, 0);
@@ -258,7 +282,7 @@ public final class RoadPathfinder {
 
         GpsMapMatcher.MatchResult destMatch = activeMatcher.match(
                 pack, destLat, destLng, 15f, Float.NaN, 0f,
-                0L, null, DEFAULT_SNAP_RADIUS_M, 8
+                0L, null, effectiveSnapM, 8
         );
         if (!destMatch.valid || destMatch.candidates.isEmpty()) {
             return RouteResult.failure(pack.packId, "dest_" + destMatch.status.wireValue, 0);

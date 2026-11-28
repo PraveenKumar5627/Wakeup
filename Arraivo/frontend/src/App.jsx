@@ -39,6 +39,7 @@ import {
   fetchTrips,
   saveTrip,
   deleteTrip,
+  stopActiveTripBackend,
   checkBackendHealth,
   cacheRouteBeforeTravel,
   saveTripRouteToCache,
@@ -189,7 +190,12 @@ export default function App() {
           const status = await LocationEnabler.getGraphStatus();
           if (!status || !status.isReady) {
             console.log('[Arraivo] Initializing offline India road graph download in background...');
-            LocationEnabler.downloadGraph({ backendUrl: BACKEND_URL }).catch((e) => {
+            LocationEnabler.downloadGraph({
+              backendUrl: BACKEND_URL,
+              ...(currentLocation?.lat && currentLocation?.lng
+                ? { currentLat: currentLocation.lat, currentLng: currentLocation.lng }
+                : {}),
+            }).catch((e) => {
               console.warn('[Arraivo] Background graph download notice:', e);
             });
           }
@@ -351,6 +357,8 @@ export default function App() {
                   durationText: 'Unavailable',
                   durationMin: null,
                 }));
+              } else if (update && update.lat && update.lng) {
+                evaluateDistance(update.lat, update.lng, restoredDest, alertDist);
               }
             },
             (msg) => setGpsError(msg),
@@ -676,6 +684,17 @@ export default function App() {
       setTravelledDistanceKm(0.0);
       evaluateDistance(loc.lat, loc.lng, dest, distKm).catch(() => {});
 
+      // Ensure selective regional graph packs covering origin/destination are available offline
+      if (isNative && LocationEnabler && typeof LocationEnabler.downloadGraph === 'function') {
+        LocationEnabler.downloadGraph({
+          backendUrl: BACKEND_URL,
+          currentLat: loc.lat,
+          currentLng: loc.lng,
+          destLat: dest.lat,
+          destLng: dest.lng,
+        }).catch(() => {});
+      }
+
       // Pre-cache highway route for offline capability
       cacheRouteBeforeTravel({
         startLat: loc.lat,
@@ -841,6 +860,7 @@ export default function App() {
   // ── Stop / End Trip & Save to History ────────────────────────────────────
   const handleStopTrip = async () => {
     stopWatch();
+    stopActiveTripBackend('active-trip').catch(() => {});
     alarmAudio.stopAlarm();
     setIsTripActive(false);
     setIsAlarmActive(false);

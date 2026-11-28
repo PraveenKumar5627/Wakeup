@@ -345,7 +345,7 @@ export default function SelectDestinationScreen({
             distanceKm: roadData.distanceKm,
             straightKm: straight,
             durationText: roadData.durationText,
-            routeType: 'road',
+            routeType: roadData.routeType || 'road',
             isCalculating: false,
           });
         } else {
