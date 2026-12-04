@@ -56,6 +56,9 @@ class RouteResponse:
     rerouted: bool = False
     off_route_distance_m: float = 0.0
     match_status: str = ""
+    pack_id: str = ""
+    required_states: List[str] = field(default_factory=list)
+    missing_state_packs: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -89,11 +92,13 @@ class TripRouteManager:
         offline_route_fn: Optional[Callable[[float, float, float, float, Optional[float]], Optional[Dict]]] = None,
         online_route_fn: Optional[Callable[[float, float, float, float], Optional[Dict]]] = None,
         cached_route_getter: Optional[Callable[[], Optional[Dict]]] = None,
+        required_states_fn: Optional[Callable[[float, float, float, float], Dict]] = None,
     ):
         self.matcher = matcher or GpsMapMatcher()
         self.offline_route_fn = offline_route_fn
         self.online_route_fn = online_route_fn
         self.cached_route_getter = cached_route_getter
+        self.required_states_fn = required_states_fn
         self.active_state: Optional[ActiveRouteState] = None
 
     def reset(self) -> None:
@@ -112,6 +117,16 @@ class TripRouteManager:
         errors: List[str] = []
         if offline_precondition_error:
             errors.append(offline_precondition_error)
+
+        req_states: List[str] = []
+        miss_states: List[str] = []
+        if self.required_states_fn is not None:
+            try:
+                st_info = self.required_states_fn(origin_lat, origin_lng, dest_lat, dest_lng) or {}
+                req_states = list(st_info.get("required_states") or [])
+                miss_states = list(st_info.get("missing_states") or [])
+            except Exception:
+                pass
 
         # Tier 1: Offline India Graph + A*
         if self.offline_route_fn is not None:
@@ -133,9 +148,17 @@ class TripRouteManager:
                         matched_start=res.get("matched_start"),
                         matched_dest=res.get("matched_dest"),
                         rerouted=True,
+                        pack_id=str(res.get("pack_id") or ""),
+                        required_states=req_states,
+                        missing_state_packs=[],
                     )
                 if res and res.get("error_reason"):
-                    errors.append(f"offline:{res['error_reason']}")
+                    err_r = str(res["error_reason"])
+                    errors.append(f"offline:{err_r}")
+                    if err_r.startswith("missing_state_pack:"):
+                        ms = err_r.split(":", 1)[1].strip()
+                        if ms and ms not in miss_states:
+                            miss_states.append(ms)
             except Exception as exc:
                 errors.append(f"offline_err:{exc}")
 
@@ -198,6 +221,8 @@ class TripRouteManager:
             route_type="unavailable",
             is_verified_road=False,
             error_reason="; ".join(errors) if errors else "No verified offline, online, or cached route available",
+            required_states=req_states,
+            missing_state_packs=miss_states,
         )
 
     def update_position(

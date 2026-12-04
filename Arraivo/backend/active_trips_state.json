@@ -1,1 +1,21 @@
-{}
+{
+  "active-trip": {
+    "trip_id": "active-trip",
+    "last_update": 1795884322.4423032,
+    "latitude": 11.0168,
+    "longitude": 76.9558,
+    "accuracy": null,
+    "timestamp": "2026-11-28T22:15:22",
+    "destination_latitude": 13.0827,
+    "destination_longitude": 80.2707,
+    "distance_km": 474.16,
+    "road_distance_km": 474.16,
+    "route_type": "road",
+    "calculation_source": "offline_astar",
+    "is_valid": true,
+    "travelled_distance_km": 0.0,
+    "duration_min": 546.4,
+    "duration_text": "9 hr 6 min",
+    "alert": false
+  }
+}

@@ -187,17 +187,20 @@ def route_between_candidates(
         if dc.perp_distance_m > max_dest_perp:
             max_dest_perp = dc.perp_distance_m
 
-    g_dist: Dict[int, float] = {}
-    dur_sec: Dict[int, float] = {}
-    parent_node: Dict[int, int] = {}
-    parent_edge: Dict[int, int] = {}
-    start_cand_map: Dict[int, int] = {}
+    has_tr = bool(getattr(pack, "restricted_from_edges", None))
+    via_nodes = getattr(pack, "restricted_via_nodes", ()) if has_tr else ()
+
+    g_dist: Dict[object, float] = {}
+    dur_sec: Dict[object, float] = {}
+    parent_state: Dict[object, object] = {}
+    parent_edge: Dict[object, int] = {}
+    start_cand_map: Dict[object, int] = {}
     closed: set = set()
 
-    # heap entry: (f_cost, g_cost, node_idx, dest_cand_idx); node_idx == -2 marks GOAL
-    pq: List[Tuple[float, float, int, int]] = []
+    # heap entry: (f_cost, g_cost, node_idx, incoming_edge_state, dest_cand_idx); node_idx == -2 marks GOAL
+    pq: List[Tuple[float, float, int, int, int]] = []
     if math.isfinite(best_direct_dist):
-        heapq.heappush(pq, (best_direct_dist, best_direct_dist, -2, -1))
+        heapq.heappush(pq, (best_direct_dist, best_direct_dist, -2, -1, -1))
 
     roads_mm = pack._roads_mm
     nodes_base = pack._nodes_off
@@ -207,28 +210,30 @@ def route_between_candidates(
 
     for si, sc in enumerate(start_cands):
         v = sc.v_node_idx
-        if sc.proj_to_v_m < g_dist.get(v, float("inf")):
-            g_dist[v] = sc.proj_to_v_m
-            dur_sec[v] = compute_edge_duration_sec(sc.proj_to_v_m, sc.hw_type, sc.max_speed_kmh)
-            parent_node[v] = -1
-            parent_edge[v] = sc.edge_idx
-            start_cand_map[v] = si
+        st_e = sc.edge_idx if (has_tr and v in via_nodes) else -1
+        sk = (v, st_e) if has_tr else v
+        if sc.proj_to_v_m < g_dist.get(sk, float("inf")):
+            g_dist[sk] = sc.proj_to_v_m
+            dur_sec[sk] = compute_edge_duration_sec(sc.proj_to_v_m, sc.hw_type, sc.max_speed_kmh)
+            parent_state[sk] = -1
+            parent_edge[sk] = sc.edge_idx
+            start_cand_map[sk] = si
             if use_dijkstra_reference:
                 h = 0.0
             else:
                 vlat, vlng = _UNPACK_NODE_LL(roads_mm, nodes_base + v * 16 + 8)
                 h = max(0.0, haversine_meters(vlat, vlng, dest_lat, dest_lng) - max_dest_perp)
-            heapq.heappush(pq, (sc.proj_to_v_m + h, sc.proj_to_v_m, v, -1))
+            heapq.heappush(pq, (sc.proj_to_v_m + h, sc.proj_to_v_m, v, st_e, -1))
 
     settled = 0
     best_goal_dist = best_direct_dist
     best_goal_dur = best_direct_dur
-    won_end_node = -1
+    won_end_state: object = -1
     won_dest_cand_idx = -1
     goal_is_direct = False
 
     while pq:
-        f_cost, g_cost, u, dc_idx = heapq.heappop(pq)
+        f_cost, g_cost, u, u_st_e, dc_idx = heapq.heappop(pq)
         if u == -2:
             if g_cost <= best_goal_dist + 1e-6:
                 if dc_idx == -1 and best_direct_sc is not None:
@@ -242,48 +247,58 @@ def route_between_candidates(
                 break
             continue
 
-        if u in closed or g_cost > g_dist.get(u, float("inf")) + 1e-6:
+        sk_u = (u, u_st_e) if has_tr else u
+        if sk_u in closed or g_cost > g_dist.get(sk_u, float("inf")) + 1e-6:
             continue
-        closed.add(u)
+        closed.add(sk_u)
         settled += 1
+        u_prev_edge = parent_edge.get(sk_u, -1)
 
         if u in dest_by_u:
             for di, dc in dest_by_u[u]:
-                total_d = g_dist[u] + dc.u_to_proj_m
+                if has_tr and u_prev_edge >= 0 and u_prev_edge != dc.edge_idx and not pack.is_turn_allowed(u_prev_edge, dc.edge_idx):
+                    continue
+                total_d = g_dist[sk_u] + dc.u_to_proj_m
                 if total_d < best_goal_dist:
                     best_goal_dist = total_d
-                    best_goal_dur = dur_sec[u] + compute_edge_duration_sec(dc.u_to_proj_m, dc.hw_type, dc.max_speed_kmh)
-                    won_end_node = u
+                    best_goal_dur = dur_sec[sk_u] + compute_edge_duration_sec(dc.u_to_proj_m, dc.hw_type, dc.max_speed_kmh)
+                    won_end_state = sk_u
                     won_dest_cand_idx = di
                     goal_is_direct = False
-                    heapq.heappush(pq, (total_d, total_d, -2, di))
+                    heapq.heappush(pq, (total_d, total_d, -2, -1, di))
 
         if settled >= DEFAULT_MAX_SETTLED_NODES:
             return PathfinderResult(valid=False, distance_km=None, duration_min=None, duration_text="Unavailable", pack_id=pack.pack_id, error_reason="search_limit_exceeded", settled_nodes=settled)
 
         e_start = _UNPACK_U32(roads_mm, offsets_base + u * 4)[0]
         e_end = _UNPACK_U32(roads_mm, offsets_base + (u + 1) * 4)[0]
-        u_g = g_dist[u]
-        u_dur = dur_sec[u]
-        sc_u = start_cand_map[u]
+        u_g = g_dist[sk_u]
+        u_dur = dur_sec[sk_u]
+        sc_u = start_cand_map[sk_u]
 
         for e_idx in range(e_start, e_end):
+            if has_tr and u_prev_edge >= 0 and not pack.is_turn_allowed(u_prev_edge, e_idx):
+                continue
             _eid, v, elen, hw_type, _ow, max_spd = _UNPACK_EDGE_ROUTE(roads_mm, edges_base + e_idx * 24)
-            if elen <= 0.0 or v in closed:
+            if elen <= 0.0:
+                continue
+            v_st_e = e_idx if (has_tr and v in via_nodes) else -1
+            sk_v = (v, v_st_e) if has_tr else v
+            if sk_v in closed:
                 continue
             next_g = u_g + elen
-            if next_g < g_dist.get(v, float("inf")):
-                g_dist[v] = next_g
-                dur_sec[v] = u_dur + compute_edge_duration_sec(elen, hw_type, max_spd)
-                parent_node[v] = u
-                parent_edge[v] = e_idx
-                start_cand_map[v] = sc_u
+            if next_g < g_dist.get(sk_v, float("inf")):
+                g_dist[sk_v] = next_g
+                dur_sec[sk_v] = u_dur + compute_edge_duration_sec(elen, hw_type, max_spd)
+                parent_state[sk_v] = sk_u
+                parent_edge[sk_v] = e_idx
+                start_cand_map[sk_v] = sc_u
                 if use_dijkstra_reference:
                     h = 0.0
                 else:
                     vlat, vlng = _UNPACK_NODE_LL(roads_mm, nodes_base + v * 16 + 8)
                     h = max(0.0, haversine_meters(vlat, vlng, dest_lat, dest_lng) - max_dest_perp)
-                heapq.heappush(pq, (next_g + h, next_g, v, -1))
+                heapq.heappush(pq, (next_g + h, next_g, v, v_st_e, -1))
 
     if goal_is_direct and best_direct_sc is not None and best_direct_dc is not None:
         geom = _build_same_edge_geometry(pack, best_direct_sc, best_direct_dc, direct_reverse)
@@ -303,22 +318,22 @@ def route_between_candidates(
             settled_nodes=settled,
         )
 
-    if won_end_node >= 0 and won_dest_cand_idx >= 0:
+    if won_end_state != -1 and won_dest_cand_idx >= 0:
         edges_arr = pack.edges
         dc = dest_cands[won_dest_cand_idx]
         traversed: List[int] = []
-        curr = won_end_node
+        curr: object = won_end_state
         sc_idx = 0
         start_edge_idx = -1
-        while curr >= 0:
-            p_node = parent_node.get(curr, -1)
+        while curr != -1:
+            p_st = parent_state.get(curr, -1)
             p_edge = parent_edge.get(curr, -1)
-            if p_node < 0:
+            if p_st == -1:
                 sc_idx = start_cand_map.get(curr, 0)
                 start_edge_idx = p_edge
                 break
             traversed.append(p_edge)
-            curr = p_node
+            curr = p_st
 
         traversed.reverse()
         sc = start_cands[sc_idx] if 0 <= sc_idx < len(start_cands) else start_cands[0]

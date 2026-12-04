@@ -402,7 +402,7 @@ def test_distance_non_negative_and_valid():
 
 
 def test_offline_graph_manifest_and_selective_packs():
-    """Verify GET/HEAD manifest endpoints, selective coordinate filtering, and real status check."""
+    """Verify GET/HEAD state-only manifest endpoints, incremental corridor selection, and SHA-256 status check."""
     head_res = client.head("/api/offline/graph/manifest")
     assert head_res.status_code == 200
     assert int(head_res.headers.get("content-length", "0")) > 100
@@ -411,49 +411,68 @@ def test_offline_graph_manifest_and_selective_packs():
     assert res.status_code == 200
     manifest = res.json()
     assert manifest["format_version"] == 2
-    assert manifest["default_pack_ids"] == ["india_backbone"]
+    assert manifest["state_only_architecture"] is True
+    assert manifest["default_pack_ids"] == ["tamil_nadu"]
+    assert "source_version" in manifest
+    assert len(manifest.get("union_territories", {})) == 8
     pack_ids = [p["pack_id"] for p in manifest["packs"]]
-    assert "india_backbone" in pack_ids
-    assert "south_tn_kl" in pack_ids
-    assert "north_east" in pack_ids
+    for expected_pid in ("tamil_nadu", "kerala", "karnataka", "goa"):
+        assert expected_pid in pack_ids
+    # Legacy composite/backbone packages must NOT be active in state-only manifest
+    for legacy_pid in ("india_backbone", "south_tn_kl", "north_east"):
+        assert legacy_pid not in pack_ids
 
-    # Selective download for Chennai -> Coimbatore includes india_backbone + south_tn_kl only
+    # Selective download for Chennai -> Coimbatore recommends tamil_nadu state pack only
     sel_tn = client.get("/api/offline/graph/select-packs?lat=13.0827&lng=80.2707&dest_lat=11.0168&dest_lng=76.9558").json()
-    assert set(sel_tn["recommended_pack_ids"]) == {"india_backbone", "south_tn_kl"}
+    assert sel_tn["recommended_pack_ids"] == ["tamil_nadu"]
 
-    # Selective download for Delhi -> Agra (no regional detailed pack built) returns only india_backbone
+    # Multi-state corridor Chennai -> Goa discovers intermediate Karnataka & skips already-installed Tamil Nadu
+    sel_goa = client.get(
+        "/api/offline/graph/select-packs?lat=13.0827&lng=80.2707&dest_lat=15.4909&dest_lng=73.8278&installed_packs=tamil_nadu"
+    ).json()
+    assert sel_goa["required_pack_ids"] == ["tamil_nadu", "karnataka", "goa"]
+    assert sel_goa["already_installed_pack_ids"] == ["tamil_nadu"]
+    assert sel_goa["download_pack_ids"] == ["karnataka", "goa"]
+
+    # Unbuilt North India Delhi (UT) -> Agra (UP) reports missing UT + missing state cleanly
     sel_north = client.get("/api/offline/graph/select-packs?lat=28.6139&lng=77.2090&dest_lat=27.1767&dest_lng=78.0081").json()
-    assert sel_north["recommended_pack_ids"] == ["india_backbone"]
+    assert sel_north["recommended_pack_ids"] == []
+    assert "uttar_pradesh" in sel_north["missing_state_ids"]
+    assert "delhi" in sel_north["missing_ut_ids"]
 
-    status = client.get("/api/offline/graph/status").json()
+    status = client.get("/api/offline/graph/status?verify_sha256=true").json()
     assert status["ready"] is True
     assert status["router_loaded"] is True
-    assert "india_backbone" in status["installed_packs"]
+    assert set(status["installed_packs"]) >= {"tamil_nadu", "kerala", "karnataka", "goa"}
     assert status["corrupt_packs"] == []
 
 
 def test_offline_graph_binary_range_resume():
-    """Verify HEAD, 206 Partial Content byte-range resume, 416 handling, and 404 guard on graph binaries."""
-    head_res = client.head("/api/offline/graph/india_backbone_roads.bin")
+    """Verify HEAD, 206 Partial Content byte-range resume, 416 handling, and 404 guard on state binaries."""
+    url = "/api/offline/graph/states/tamil_nadu/tamil_nadu_roads.bin"
+    head_res = client.head(url)
     assert head_res.status_code == 200
     total_size = int(head_res.headers["content-length"])
     assert total_size > 1_000_000
 
-    r1 = client.get("/api/offline/graph/india_backbone_roads.bin", headers={"Range": "bytes=0-31"})
+    r1 = client.get(url, headers={"Range": "bytes=0-31"})
     assert r1.status_code == 206
     assert r1.headers["content-range"] == f"bytes 0-31/{total_size}"
     assert r1.content[:4] == b"ARVG"
     assert len(r1.content) == 32
 
-    r2 = client.get("/api/offline/graph/india_backbone_roads.bin", headers={"Range": "bytes=32-63"})
+    r2 = client.get(url, headers={"Range": "bytes=32-63"})
     assert r2.status_code == 206
     assert len(r2.content) == 32
 
-    r_bad = client.get("/api/offline/graph/india_backbone_roads.bin", headers={"Range": f"bytes={total_size + 100}-"})
+    r_bad = client.get(url, headers={"Range": f"bytes={total_size + 100}-"})
     assert r_bad.status_code == 416
 
     r_missing = client.get("/api/offline/graph/nonexistent_pack.bin")
     assert r_missing.status_code == 404
+
+    r_legacy_unlisted = client.get("/api/offline/graph/india_backbone_roads.bin")
+    assert r_legacy_unlisted.status_code == 404
 
 
 def test_offline_ocean_never_falls_back_to_haversine_alarm():
@@ -478,7 +497,7 @@ def test_offline_ocean_never_falls_back_to_haversine_alarm():
 
 
 def test_offline_airport_and_interzone_routes():
-    """Verify Chennai Central -> Airport and Mumbai -> Pune compute offline road routes without straight-line fallback."""
+    """Verify Chennai Central -> Airport and cross-state TN->KA / TN->KL compute offline road routes without straight-line fallback."""
     airport_res = client.post(
         "/calculate-distance",
         json={
@@ -495,24 +514,25 @@ def test_offline_airport_and_interzone_routes():
     assert ap["route_type"] == "road"
     assert ap["distance_km"] is not None and 15.0 <= ap["distance_km"] <= 28.0
 
-    mumbai_pune = client.post(
+    chennai_blr = client.post(
         "/calculate-distance",
         json={
-            "current_latitude": 19.0760,
-            "current_longitude": 72.8777,
-            "destination_latitude": 18.5204,
-            "destination_longitude": 73.8567,
+            "current_latitude": 13.0827,
+            "current_longitude": 80.2707,
+            "destination_latitude": 12.9716,
+            "destination_longitude": 77.5946,
             "alert_distance": 5.0,
         },
     )
-    assert mumbai_pune.status_code == 200
-    mp = mumbai_pune.json()
-    assert mp["is_valid"] is True
-    assert mp["distance_km"] is not None and 120.0 <= mp["distance_km"] <= 180.0
+    assert chennai_blr.status_code == 200
+    cb = chennai_blr.json()
+    assert cb["is_valid"] is True
+    assert cb["route_type"] == "road"
+    assert cb["distance_km"] is not None and 280.0 <= cb["distance_km"] <= 390.0
 
 
 def test_active_trip_lifecycle_and_persistence():
-    """Verify /api/trip/update-location -> /active-status -> /stop lifecycle."""
+    """Verify /api/trip/update-location -> /active-status -> /stop lifecycle across state routing."""
     tid = "pytest-trip-sync"
     up = client.post(
         "/api/trip/update-location",
@@ -534,9 +554,29 @@ def test_active_trip_lifecycle_and_persistence():
     assert st["trip_id"] == tid
     assert st["alert"] is True
 
+    # Cross-state active-trip update (Coimbatore, TN -> Kochi, KL)
+    cross_tid = "pytest-trip-cross-state"
+    up_c = client.post(
+        "/api/trip/update-location",
+        json={
+            "trip_id": cross_tid,
+            "latitude": 11.0168,
+            "longitude": 76.9558,
+            "destination_latitude": 9.9312,
+            "destination_longitude": 76.2673,
+            "alert_distance": 5.0,
+            "accuracy": 8.0,
+        },
+    )
+    assert up_c.status_code == 200
+    assert 150.0 <= up_c.json()["distance_km"] <= 230.0
+    assert up_c.json()["alert"] is False
+
     stop = client.post("/api/trip/stop", json={"trip_id": tid}).json()
     assert stop["stopped"] is True
     assert stop["had_active"] is True
+
+    client.post("/api/trip/stop", json={"trip_id": cross_tid})
 
     st_after = client.get(f"/api/trip/active-status?trip_id={tid}").json()
     assert st_after["active"] is False

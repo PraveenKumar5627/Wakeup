@@ -7,12 +7,13 @@ with minimal RAM footprint.
 
 from __future__ import annotations
 
+import json
 import math
 import mmap
 import os
 import struct
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -178,6 +179,44 @@ class MappedGraphPack:
             if total_entries > 0
             else np.empty(0, dtype="<u4")
         )
+
+        self.forbidden_turns: Dict[int, Set[int]] = {}
+        self.mandatory_turns: Dict[int, Set[int]] = {}
+        self.restricted_via_nodes: Set[int] = set()
+        self.restricted_from_edges: Set[int] = set()
+        tr_path = os.path.join(os.path.dirname(roads_path), "turn_restrictions.json")
+        if os.path.isfile(tr_path):
+            try:
+                with open(tr_path, "r", encoding="utf-8") as trf:
+                    tr_items = json.load(trf)
+                if isinstance(tr_items, list):
+                    for item in tr_items:
+                        fe = int(item.get("from_edge_id", -1))
+                        te = int(item.get("to_edge_id", -1))
+                        vn = int(item.get("via_node_idx", -1))
+                        rk = str(item.get("restriction_type", "")).lower()
+                        if fe < 0 or te < 0 or vn < 0:
+                            continue
+                        self.restricted_via_nodes.add(vn)
+                        self.restricted_from_edges.add(fe)
+                        if rk.startswith("only_"):
+                            self.mandatory_turns.setdefault(fe, set()).add(te)
+                        elif rk.startswith("no_"):
+                            self.forbidden_turns.setdefault(fe, set()).add(te)
+            except Exception:
+                pass
+
+    def is_turn_allowed(self, prev_edge_id: int, next_edge_id: int) -> bool:
+        """Check OSM turn restriction between consecutive edges at a restricted via node."""
+        if not self.restricted_from_edges or prev_edge_id not in self.restricted_from_edges:
+            return True
+        only_set = self.mandatory_turns.get(prev_edge_id)
+        if only_set is not None and next_edge_id not in only_set:
+            return False
+        banned_set = self.forbidden_turns.get(prev_edge_id)
+        if banned_set is not None and next_edge_id in banned_set:
+            return False
+        return True
 
     def in_coverage(self, lat: float, lng: float) -> bool:
         if self.closed:

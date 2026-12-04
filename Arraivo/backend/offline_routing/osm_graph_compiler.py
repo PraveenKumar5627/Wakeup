@@ -99,7 +99,18 @@ BACKBONE_HIGHWAYS = {
 }
 
 EXCLUDED_ACCESS = {"private", "no", "agricultural", "forestry", "delivery", "customers"}
+POSITIVE_ACCESS = {"yes", "designated", "permissive", "official"}
 EXCLUDED_SERVICE = {"parking_aisle", "driveway", "alley", "emergency_access", "private"}
+SUPPORTED_TURN_RESTRICTIONS = {
+    "no_left_turn",
+    "no_right_turn",
+    "no_straight_on",
+    "no_u_turn",
+    "no_entry",
+    "only_left_turn",
+    "only_right_turn",
+    "only_straight_on",
+}
 
 NODE_DTYPE = np.dtype([("osm_id", "<i8"), ("lat", "<f4"), ("lng", "<f4")], align=False)
 EDGE_DTYPE = np.dtype(
@@ -189,14 +200,90 @@ def is_routable_way(tags, highway_whitelist: Optional[Set[str]] = None) -> Tuple
     allowed = highway_whitelist or ALL_ROUTABLE_HIGHWAYS
     if hw not in allowed:
         return False, None
-    access = (tags.get("motor_vehicle") or tags.get("vehicle") or tags.get("access") or "").strip().lower()
-    if access in EXCLUDED_ACCESS:
-        return False, None
+    # Check specific motor vehicle / car tags before general access; positive explicit tags override general 'no'
+    for key in ("motorcar", "motor_vehicle", "vehicle", "access"):
+        val = (tags.get(key) or "").strip().lower()
+        if not val:
+            continue
+        if val in POSITIVE_ACCESS:
+            break
+        if val in EXCLUDED_ACCESS:
+            return False, None
     if hw == "service":
         svc = (tags.get("service") or "").strip().lower()
         if svc in EXCLUDED_SERVICE:
             return False, None
     return True, hw
+
+
+def parse_edge_structure_flags_and_layer(tags, hw: str) -> Tuple[int, int]:
+    """Extract ARVG v2 flags (roundabout, bridge, tunnel) + packed layer value in uint16 reserved."""
+    flags = 4 if tags.get("junction") == "roundabout" else 0
+    bridge_val = (tags.get("bridge") or "").strip().lower()
+    tunnel_val = (tags.get("tunnel") or "").strip().lower()
+    is_bridge = bool(bridge_val and bridge_val not in ("no", "false", "0"))
+    is_tunnel = bool(tunnel_val and tunnel_val not in ("no", "false", "0"))
+    if is_bridge:
+        flags |= 2 | 8
+    if is_tunnel:
+        flags |= 2 | 16
+
+    reserved = 0
+    raw_layer = (tags.get("layer") or "").strip().split(";")[0].strip()
+    if raw_layer:
+        try:
+            layer_int = max(-50, min(50, int(float(raw_layer))))
+            if layer_int != 0:
+                reserved = (1 << 8) | ((layer_int + 64) & 0xFF)
+        except Exception:
+            reserved = 0
+    return flags, reserved
+
+
+def collect_turn_restrictions(
+    pbf_paths: Sequence[str],
+) -> List[Tuple[int, int, int, str]]:
+    """Scan OSM relation(type=restriction) records for motorcar/driving turn rules."""
+    restrictions: List[Tuple[int, int, int, str]] = []
+    seen_rel_ids: Set[int] = set()
+    rel_filter = osmium.filter.TagFilter(("type", "restriction"))
+
+    for pbf in pbf_paths:
+        for obj in osmium.FileProcessor(pbf, osmium.osm.RELATION).with_filter(rel_filter):
+            rid = int(obj.id)
+            if rid in seen_rel_ids:
+                continue
+            seen_rel_ids.add(rid)
+
+            raw_except = (obj.tags.get("except") or "").lower()
+            if raw_except:
+                exc_tokens = {x.strip() for x in raw_except.split(";")}
+                if "motorcar" in exc_tokens or "motor_vehicle" in exc_tokens:
+                    continue
+
+            r_kind = (
+                obj.tags.get("restriction:motorcar")
+                or obj.tags.get("restriction:motor_vehicle")
+                or obj.tags.get("restriction")
+                or ""
+            ).strip().lower()
+            if r_kind not in SUPPORTED_TURN_RESTRICTIONS:
+                continue
+
+            from_ways: List[int] = []
+            to_ways: List[int] = []
+            via_nodes: List[int] = []
+            for m in obj.members:
+                if m.type == "w" and m.role == "from":
+                    from_ways.append(int(m.ref))
+                elif m.type == "w" and m.role == "to":
+                    to_ways.append(int(m.ref))
+                elif m.type == "n" and m.role == "via":
+                    via_nodes.append(int(m.ref))
+
+            if len(from_ways) == 1 and len(to_ways) == 1 and len(via_nodes) == 1:
+                restrictions.append((from_ways[0], via_nodes[0], to_ways[0], r_kind))
+    return restrictions
 
 
 def collect_graph_osm_nodes(
@@ -366,11 +453,18 @@ def _prune_small_components(
     len_arr: np.ndarray,
     min_comp_nodes: int = 12,
     min_comp_road_m: float = 2000.0,
+    protected_nodes: Optional[np.ndarray] = None,
+    valid_nodes: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, int]]:
-    """Union-Find pruning of isolated micro-fragments while preserving main network and valid islands."""
+    """Union-Find pruning of isolated micro-fragments while preserving main network, border crossings, and valid islands."""
     parent = np.arange(num_nodes, dtype=np.int32)
     comp_nodes = np.ones(num_nodes, dtype=np.int32)
     comp_len_m = np.zeros(num_nodes, dtype=np.float64)
+    comp_protected = (
+        protected_nodes.copy()
+        if protected_nodes is not None
+        else np.zeros(num_nodes, dtype=bool)
+    )
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -387,21 +481,30 @@ def _prune_small_components(
             parent[rv] = ru
             comp_nodes[ru] += comp_nodes[rv]
             comp_len_m[ru] += comp_len_m[rv] + float(len_arr[i])
+            if comp_protected[rv]:
+                comp_protected[ru] = True
         else:
             comp_len_m[ru] += float(len_arr[i])
 
-    # Compress roots
+    # Compress roots (counting only actually populated nodes in this region)
     keep_node = np.zeros(num_nodes, dtype=bool)
     total_comps = 0
     kept_comps = 0
     pruned_nodes = 0
     for i in range(num_nodes):
+        if valid_nodes is not None and not valid_nodes[i]:
+            continue
         r = find(i)
+        is_keep = bool(
+            (comp_nodes[r] >= min_comp_nodes)
+            or (comp_len_m[r] >= min_comp_road_m)
+            or comp_protected[r]
+        )
         if r == i:
             total_comps += 1
-            if comp_nodes[r] >= min_comp_nodes or comp_len_m[r] >= min_comp_road_m:
+            if is_keep:
                 kept_comps += 1
-        keep_node[i] = (comp_nodes[r] >= min_comp_nodes) or (comp_len_m[r] >= min_comp_road_m)
+        keep_node[i] = is_keep
         if not keep_node[i]:
             pruned_nodes += 1
 
@@ -423,11 +526,26 @@ def compile_pbf_pack(
     cell_size_deg: float = 0.02,
     is_backbone: bool = False,
     simplify_tolerance_m: float = 2.0,
+    boundary_filter: Optional[Any] = None,
+    state_name: Optional[str] = None,
+    boundary_overlap_m: float = 0.0,
+    pack_version: str = "1.0",
+    output_rel_dir: str = "",
 ) -> Dict:
-    """Compile real OSM PBF file(s) into verified ARVG v2 + ARVS v2 binaries."""
+    """Compile real OSM PBF file(s) into verified ARVG v2 + ARVS v2 binaries using true segment-polygon clipping."""
     t_start = time.time()
     os.makedirs(out_dir, exist_ok=True)
     print(f"\n[Compile Pack '{pack_id}'] Sources={pbf_paths}", flush=True)
+
+    raw_restrictions: List[Tuple[int, int, int, str]] = []
+    if not is_backbone:
+        raw_restrictions = collect_turn_restrictions(pbf_paths)
+    restricted_way_ids: Set[int] = set()
+    restricted_via_nodes: Set[int] = set()
+    for fw, vn, tw, _rk in raw_restrictions:
+        restricted_way_ids.add(fw)
+        restricted_way_ids.add(tw)
+        restricted_via_nodes.add(vn)
 
     graph_osm_ids, hw_counts, total_ways = collect_graph_osm_nodes(pbf_paths, highway_whitelist)
     if len(graph_osm_ids) == 0:
@@ -438,6 +556,7 @@ def compile_pbf_pack(
     raw_num_nodes = len(graph_osm_ids)
     raw_lats = np.full(raw_num_nodes, np.nan, dtype=np.float32)
     raw_lngs = np.full(raw_num_nodes, np.nan, dtype=np.float32)
+    raw_boundary_hw: Dict[int, int] = {}
 
     del graph_osm_ids
 
@@ -453,14 +572,19 @@ def compile_pbf_pack(
     edge_ow = array.array("B")
     edge_spd = array.array("B")
     edge_flags = array.array("B")
+    edge_reserved = array.array("H")
     edge_geom_off = array.array("I")
     edge_geom_len = array.array("H")
 
     geom_lats = array.array("f")
     geom_lngs = array.array("f")
 
-    seen_way_ids: Set[int] = set() if len(pbf_paths) > 1 else set()
+    seen_way_ids: Set[int] = set()
+    way_raw_edges: Dict[int, List[int]] = {}
     multi_pbf = len(pbf_paths) > 1
+    effective_clip_box = (
+        boundary_filter.buffered_bbox if boundary_filter is not None else bbox_clip
+    )
 
     # Helper arrays per split edge
     def add_directed_edge(
@@ -473,6 +597,8 @@ def compile_pbf_pack(
         oneway_stored: int,
         spd: int,
         flags: int,
+        reserved: int,
+        track_way_id: Optional[int],
     ) -> None:
         n_pts = len(pts_lat)
         if n_pts < 2:
@@ -482,6 +608,7 @@ def compile_pbf_pack(
             pts_lng = pts_lng[::2] + [pts_lng[-1]]
             n_pts = len(pts_lat)
 
+        raw_ei = len(edge_u)
         g_off = len(geom_lats)
         geom_lats.extend(pts_lat)
         geom_lngs.extend(pts_lng)
@@ -493,17 +620,22 @@ def compile_pbf_pack(
         edge_ow.append(oneway_stored)
         edge_spd.append(spd)
         edge_flags.append(flags)
+        edge_reserved.append(reserved)
         edge_geom_off.append(g_off)
         edge_geom_len.append(n_pts)
+        if track_way_id is not None:
+            way_raw_edges.setdefault(track_way_id, []).append(raw_ei)
 
     t2 = time.time()
+    kept_way_ids_set = 0
+    clipped_border_edges = 0
     for pbf in pbf_paths:
         fp = osmium.FileProcessor(pbf).with_locations("flex_mem").with_filter(tag_filter)
         for obj in fp:
             if not obj.is_way():
                 continue
+            wid = int(obj.id)
             if multi_pbf:
-                wid = obj.id
                 if wid in seen_way_ids:
                     continue
                 seen_way_ids.add(wid)
@@ -529,25 +661,49 @@ def compile_pbf_pack(
             if not valid_way or n_len < 2:
                 continue
 
-            if bbox_clip is not None:
-                bmin_la, bmin_ln, bmax_la, bmax_ln = bbox_clip
-                mid_lat, mid_lng = lats[0], lngs[0]
-                if not (bmin_la <= mid_lat <= bmax_la and bmin_ln <= mid_lng <= bmax_ln):
+            if effective_clip_box is not None:
+                bmin_la, bmin_ln, bmax_la, bmax_ln = effective_clip_box
+                if (
+                    max(lats) < bmin_la
+                    or min(lats) > bmax_la
+                    or max(lngs) < bmin_ln
+                    or min(lngs) > bmax_ln
+                ):
                     continue
 
             hw_type = HIGHWAY_NAME_TO_TYPE.get(hw, HW_OTHER)
             spd = parse_maxspeed(obj.tags, hw_type)
             ow_dir = parse_oneway(obj.tags, hw)
-            base_flags = 4 if obj.tags.get("junction") == "roundabout" else 0
-            if obj.tags.get("bridge") in ("yes", "viaduct") or obj.tags.get("tunnel") in ("yes", "building_passage"):
-                base_flags |= 2
+            base_flags, base_reserved = parse_edge_structure_flags_and_layer(obj.tags, hw)
+            track_wid = wid if wid in restricted_way_ids else None
 
+            way_emitted = False
             seg_start = 0
             last_idx = n_len - 1
             for k in range(1, n_len):
                 nid_k = nids[k]
                 if k == last_idx or nid_k in graph_node_set:
                     nid_s = nids[seg_start]
+                    sub_lats = lats[seg_start : k + 1]
+                    sub_lngs = lngs[seg_start : k + 1]
+
+                    # Segment-accurate geometric clipping: preserve any sub-edge intersecting
+                    # the polygon or bbox clip without depending on the way's first node.
+                    if boundary_filter is not None:
+                        if not boundary_filter.way_or_polyline_intersects(sub_lats, sub_lngs, use_buffer=True):
+                            seg_start = k
+                            continue
+                    elif bbox_clip is not None:
+                        bmin_la, bmin_ln, bmax_la, bmax_ln = bbox_clip
+                        if (
+                            max(sub_lats) < bmin_la
+                            or min(sub_lats) > bmax_la
+                            or max(sub_lngs) < bmin_ln
+                            or min(sub_lngs) > bmax_ln
+                        ):
+                            seg_start = k
+                            continue
+
                     u_raw = osm_to_raw_idx[nid_s]
                     v_raw = osm_to_raw_idx[nid_k]
                     raw_lats[u_raw] = lats[seg_start]
@@ -555,37 +711,57 @@ def compile_pbf_pack(
                     raw_lats[v_raw] = lats[k]
                     raw_lngs[v_raw] = lngs[k]
 
-                    sub_lats = lats[seg_start : k + 1]
-                    sub_lngs = lngs[seg_start : k + 1]
+                    if boundary_filter is not None:
+                        u_in = boundary_filter.strictly_inside(lats[seg_start], lngs[seg_start])
+                        v_in = boundary_filter.strictly_inside(lats[k], lngs[k])
+                        if u_in != v_in or (not u_in and not v_in):
+                            clipped_border_edges += 1
+                            prev_u_hw = raw_boundary_hw.get(u_raw, 99)
+                            if hw_type < prev_u_hw:
+                                raw_boundary_hw[u_raw] = hw_type
+                            prev_v_hw = raw_boundary_hw.get(v_raw, 99)
+                            if hw_type < prev_v_hw:
+                                raw_boundary_hw[v_raw] = hw_type
 
                     if u_raw != v_raw or len(sub_lats) >= 3:
                         exact_dist_m = max(0.5, _fast_polyline_m(sub_lats, sub_lngs))
                         if simplify_tolerance_m > 0.0 and len(sub_lats) >= 4:
                             sub_lats, sub_lngs = _simplify_collinear(sub_lats, sub_lngs, simplify_tolerance_m)
                         if ow_dir == 1:
-                            add_directed_edge(u_raw, v_raw, sub_lats, sub_lngs, exact_dist_m, hw_type, 1, spd, base_flags)
+                            add_directed_edge(
+                                u_raw, v_raw, sub_lats, sub_lngs, exact_dist_m,
+                                hw_type, 1, spd, base_flags, base_reserved, track_wid,
+                            )
                         elif ow_dir == -1:
                             add_directed_edge(
-                                v_raw, u_raw, sub_lats[::-1], sub_lngs[::-1],
-                                exact_dist_m, hw_type, 1, spd, base_flags | 1,
+                                v_raw, u_raw, sub_lats[::-1], sub_lngs[::-1], exact_dist_m,
+                                hw_type, 1, spd, base_flags | 1, base_reserved, track_wid,
                             )
                         else:
-                            add_directed_edge(u_raw, v_raw, sub_lats, sub_lngs, exact_dist_m, hw_type, 0, spd, base_flags)
                             add_directed_edge(
-                                v_raw, u_raw, sub_lats[::-1], sub_lngs[::-1],
-                                exact_dist_m, hw_type, 0, spd, base_flags | 1,
+                                u_raw, v_raw, sub_lats, sub_lngs, exact_dist_m,
+                                hw_type, 0, spd, base_flags, base_reserved, track_wid,
                             )
+                            add_directed_edge(
+                                v_raw, u_raw, sub_lats[::-1], sub_lngs[::-1], exact_dist_m,
+                                hw_type, 0, spd, base_flags | 1, base_reserved, track_wid,
+                            )
+                        way_emitted = True
                     seg_start = k
+            if way_emitted:
+                kept_way_ids_set += 1
 
     seen_way_ids.clear()
     del graph_node_set
     gc.collect()
 
     print(
-        f"  [Pass 2] Extracted {len(edge_u):,} raw directed edges, {len(geom_lats):,} geom pts in {time.time() - t2:.1f}s",
+        f"  [Pass 2] Extracted {len(edge_u):,} raw directed edges ({kept_way_ids_set:,} ways, "
+        f"{clipped_border_edges:,} border edges), {len(geom_lats):,} geom pts in {time.time() - t2:.1f}s",
         flush=True,
     )
 
+    raw_num_edges = len(edge_u)
     u_np = np.frombuffer(edge_u, dtype=np.uint32).copy()
     v_np = np.frombuffer(edge_v, dtype=np.uint32).copy()
     len_np = np.frombuffer(edge_len, dtype=np.float32).copy()
@@ -593,26 +769,61 @@ def compile_pbf_pack(
     ow_np = np.frombuffer(edge_ow, dtype=np.uint8).copy()
     spd_np = np.frombuffer(edge_spd, dtype=np.uint8).copy()
     flg_np = np.frombuffer(edge_flags, dtype=np.uint8).copy()
+    res_np = np.frombuffer(edge_reserved, dtype=np.uint16).copy()
     goff_np = np.frombuffer(edge_geom_off, dtype=np.uint32).copy()
     glen_np = np.frombuffer(edge_geom_len, dtype=np.uint16).copy()
-    del edge_u, edge_v, edge_len, edge_hw, edge_ow, edge_spd, edge_flags, edge_geom_off, edge_geom_len
+    del edge_u, edge_v, edge_len, edge_hw, edge_ow, edge_spd, edge_flags, edge_reserved, edge_geom_off, edge_geom_len
 
-    # Reconstruct raw_osm_ids array inverted from osm_to_raw_idx
+    # Reconstruct raw_osm_ids array inverted from osm_to_raw_idx & record restriction via_node mappings
+    via_osm_to_raw_idx: Dict[int, int] = {}
     raw_osm_ids = np.empty(raw_num_nodes, dtype=np.int64)
     for oid, ridx in osm_to_raw_idx.items():
         raw_osm_ids[ridx] = oid
+        if oid in restricted_via_nodes:
+            via_osm_to_raw_idx[oid] = ridx
     osm_to_raw_idx.clear()
     del osm_to_raw_idx
 
-    # Prune unpopulated nodes & tiny disconnected micro-components (<12 nodes & <2 km)
+    # Prune unpopulated nodes & tiny disconnected micro-components (<12 nodes & <2 km), preserving protected border crossings
     valid_raw_node = ~np.isnan(raw_lats)
-    keep_comp, comp_stats = _prune_small_components(raw_num_nodes, u_np, v_np, len_np)
+    protected_mask = np.zeros(raw_num_nodes, dtype=bool)
+    for ridx in raw_boundary_hw:
+        protected_mask[ridx] = True
+    keep_comp, comp_stats = _prune_small_components(
+        raw_num_nodes, u_np, v_np, len_np, protected_nodes=protected_mask, valid_nodes=valid_raw_node
+    )
     keep_node_mask = valid_raw_node & keep_comp
 
     old_to_new = np.full(raw_num_nodes, -1, dtype=np.int32)
     kept_raw_indices = np.flatnonzero(keep_node_mask)
     num_nodes = len(kept_raw_indices)
     old_to_new[kept_raw_indices] = np.arange(num_nodes, dtype=np.int32)
+
+    via_osm_to_final_node: Dict[int, int] = {}
+    for oid, ridx in via_osm_to_raw_idx.items():
+        fn = int(old_to_new[ridx])
+        if fn >= 0:
+            via_osm_to_final_node[oid] = fn
+    via_osm_to_raw_idx.clear()
+
+    boundary_connections: List[Dict] = []
+    for ridx, m_hw in raw_boundary_hw.items():
+        nidx = int(old_to_new[ridx])
+        if nidx >= 0:
+            oid = int(raw_osm_ids[ridx])
+            boundary_connections.append(
+                {
+                    "boundary_id": f"osm_{oid}",
+                    "osm_id": oid,
+                    "node_idx": nidx,
+                    "lat": round(float(raw_lats[ridx]), 6),
+                    "lng": round(float(raw_lngs[ridx]), 6),
+                    "hw_type": int(m_hw),
+                }
+            )
+    boundary_connections.sort(key=lambda b: (b["hw_type"], b["osm_id"]))
+    raw_boundary_hw.clear()
+    del protected_mask
 
     edge_keep = keep_node_mask[u_np] & keep_node_mask[v_np]
     kept_edge_idx = np.flatnonzero(edge_keep)
@@ -626,6 +837,7 @@ def compile_pbf_pack(
     ow_kept = ow_np[kept_edge_idx]
     spd_kept = spd_np[kept_edge_idx]
     flg_kept = flg_np[kept_edge_idx]
+    res_kept = res_np[kept_edge_idx]
     goff_kept = goff_np[kept_edge_idx]
     glen_kept = glen_np[kept_edge_idx]
 
@@ -635,7 +847,7 @@ def compile_pbf_pack(
     nodes_arr["lng"] = raw_lngs[kept_raw_indices]
 
     del raw_osm_ids, raw_lats, raw_lngs, keep_node_mask, valid_raw_node, keep_comp, old_to_new
-    del u_np, v_np, len_np, hw_np, ow_np, spd_np, flg_np, goff_np, glen_np
+    del u_np, v_np, len_np, hw_np, ow_np, spd_np, flg_np, res_np, goff_np, glen_np
     gc.collect()
 
     # Compact geometry points if any edges were pruned so zero dead geometry bytes ship
@@ -651,10 +863,13 @@ def compile_pbf_pack(
     ow_sorted = ow_kept[order]
     spd_sorted = spd_kept[order]
     flg_sorted = flg_kept[order]
+    res_sorted = res_kept[order]
     goff_sorted = goff_kept[order]
     glen_sorted = glen_kept[order]
 
     num_edges = len(u_sorted)
+    raw_edge_to_final = np.full(raw_num_edges, -1, dtype=np.int32)
+    raw_edge_to_final[kept_edge_idx[order]] = np.arange(num_edges, dtype=np.int32)
     num_geom = int(np.sum(glen_sorted, dtype=np.int64))
     geom_arr = np.empty(num_geom, dtype=GEOM_DTYPE)
     new_goff = np.empty(num_edges, dtype=np.uint32)
@@ -675,6 +890,54 @@ def compile_pbf_pack(
     counts = np.bincount(u_sorted, minlength=num_nodes)
     np.cumsum(counts, out=csr_offsets[1:])
 
+    # Resolve state-scoped turn restrictions onto exact final compiled edge IDs & mark flags |= 32
+    resolved_restrictions: List[Dict] = []
+    if raw_restrictions and via_osm_to_final_node:
+        seen_tr_keys: Set[Tuple[int, int, int, str]] = set()
+        for fw, via_oid, tw, r_kind in raw_restrictions:
+            via_nidx = via_osm_to_final_node.get(via_oid, -1)
+            if via_nidx < 0:
+                continue
+            from_cands = []
+            for re_i in way_raw_edges.get(fw, ()):
+                fe = int(raw_edge_to_final[re_i])
+                if fe >= 0 and int(v_sorted[fe]) == via_nidx:
+                    from_cands.append(fe)
+            if not from_cands:
+                continue
+            to_cands = []
+            for re_i in way_raw_edges.get(tw, ()):
+                te = int(raw_edge_to_final[re_i])
+                if te >= 0 and int(u_sorted[te]) == via_nidx:
+                    to_cands.append(te)
+            if not to_cands:
+                continue
+            for fe in from_cands:
+                for te in to_cands:
+                    if fe == te and r_kind != "no_u_turn":
+                        continue
+                    tkey = (fe, via_nidx, te, r_kind)
+                    if tkey in seen_tr_keys:
+                        continue
+                    seen_tr_keys.add(tkey)
+                    flg_sorted[fe] |= 32
+                    flg_sorted[te] |= 32
+                    resolved_restrictions.append({
+                        "from_way_id": fw,
+                        "from_edge_id": fe,
+                        "via_osm_id": via_oid,
+                        "via_node_idx": via_nidx,
+                        "to_way_id": tw,
+                        "to_edge_id": te,
+                        "restriction_type": r_kind,
+                    })
+    way_raw_edges.clear()
+    del raw_edge_to_final
+
+    bridge_edges = int(np.count_nonzero((flg_sorted & 8) != 0))
+    tunnel_edges = int(np.count_nonzero((flg_sorted & 16) != 0))
+    layered_edges = int(np.count_nonzero(res_sorted != 0))
+
     edges_arr = np.empty(num_edges, dtype=EDGE_DTYPE)
     edges_arr["edge_id"] = np.arange(num_edges, dtype=np.uint32)
     edges_arr["target_idx"] = v_sorted
@@ -685,7 +948,7 @@ def compile_pbf_pack(
     edges_arr["flags"] = flg_sorted
     edges_arr["geom_offset"] = new_goff
     edges_arr["geom_length"] = glen_sorted
-    edges_arr["reserved"] = 0
+    edges_arr["reserved"] = res_sorted
 
     min_lat = float(np.min(nodes_arr["lat"]))
     max_lat = float(np.max(nodes_arr["lat"]))
@@ -792,12 +1055,22 @@ def compile_pbf_pack(
         flush=True,
     )
 
+    rel_dir_clean = output_rel_dir.strip("/")
+    rel_roads = f"{rel_dir_clean}/{roads_filename}" if rel_dir_clean else roads_filename
+    rel_spatial = f"{rel_dir_clean}/{spatial_filename}" if rel_dir_clean else spatial_filename
+
     return {
         "pack_id": pack_id,
+        "state": state_name or pack_id,
+        "version": pack_version,
         "roads_file": roads_filename,
         "spatial_file": spatial_filename,
+        "output_rel_dir": rel_dir_clean,
+        "rel_roads_path": rel_roads,
+        "rel_spatial_path": rel_spatial,
         "format_version": FORMAT_VERSION,
         "is_backbone": is_backbone,
+        "boundary_overlap_m": boundary_overlap_m,
         "num_nodes": num_nodes,
         "num_edges": num_edges,
         "num_geom_points": num_geom,
@@ -815,15 +1088,29 @@ def compile_pbf_pack(
             "total_entries": int(len(entries_np)),
         },
         "component_stats": comp_stats,
+        "topology_summary": {
+            "bridge_edges": bridge_edges,
+            "tunnel_edges": tunnel_edges,
+            "layered_edges": layered_edges,
+            "turn_restriction_count": len(resolved_restrictions),
+            "clipped_border_edges": clipped_border_edges,
+            "border_edge_share": round(clipped_border_edges / max(1, num_edges), 5),
+        },
+        "boundary_connection_count": len(boundary_connections),
+        "boundary_connections": boundary_connections,
+        "turn_restriction_count": len(resolved_restrictions),
+        "turn_restrictions": resolved_restrictions,
         "highway_way_counts": dict(hw_counts.most_common()),
         "files": {
             "roads": {
                 "filename": roads_filename,
+                "path": rel_roads,
                 "size_bytes": roads_size,
                 "sha256": roads_sha,
             },
             "spatial": {
                 "filename": spatial_filename,
+                "path": rel_spatial,
                 "size_bytes": spatial_size,
                 "sha256": spatial_sha,
             },
@@ -836,81 +1123,163 @@ def write_manifest_and_metadata(
     out_dir: str,
     pack_reports: List[Dict],
     default_pack_ids: List[str],
-    graph_version: str = "2.0.0-osm-india",
+    graph_version: str = "3.0.0",
+    github_release_base_url: Optional[str] = None,
+    unbuilt_state_ids: Optional[List[str]] = None,
+    state_adjacency: Optional[Dict[str, Any]] = None,
+    source_version: str = "geofabrik-india-osm",
+    union_territories: Optional[Dict[str, Any]] = None,
+    cross_state_validated: Optional[bool] = None,
 ) -> Tuple[str, str]:
-    """Generate genuine metadata.json and manifest.json with live UTC timestamp and ODbL attribution."""
+    """Generate genuine metadata.json and manifest.json with state metadata, UT strategy, adjacency, and release URLs."""
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    total_nodes = sum(p["num_nodes"] for p in pack_reports)
-    total_edges = sum(p["num_edges"] for p in pack_reports)
+    validated_reports = [p for p in pack_reports if p.get("validated", True)]
+    total_nodes = sum(p["num_nodes"] for p in validated_reports)
+    total_edges = sum(p["num_edges"] for p in validated_reports)
     total_bytes = sum(
         p["files"]["roads"]["size_bytes"] + p["files"]["spatial"]["size_bytes"]
-        for p in pack_reports
+        for p in validated_reports
     )
+
+    rel_base = github_release_base_url.rstrip("/") if github_release_base_url else None
+    adj_map = (state_adjacency or {}).get("states", {}) if state_adjacency else {}
+    ut_info = union_territories or {}
+
+    def _compact_meta_pack(rep: Dict) -> Dict:
+        copy = dict(rep)
+        b_conns = copy.pop("boundary_connections", [])
+        tr_list = copy.pop("turn_restrictions", [])
+        copy["boundary_connection_count"] = rep.get("boundary_connection_count", len(b_conns))
+        copy["turn_restriction_count"] = rep.get("turn_restriction_count", len(tr_list))
+        if rep["pack_id"] in adj_map:
+            copy["adjacent_states"] = adj_map[rep["pack_id"]]
+        return copy
 
     metadata = {
         "graph_version": graph_version,
+        "source_version": source_version,
         "format_version": FORMAT_VERSION,
         "created_at_utc": now_utc,
         "attribution": "Road data © OpenStreetMap contributors, ODbL 1.0 (Geofabrik Asia/India extracts)",
         "license": "ODbL 1.0",
         "source": "Geofabrik India OpenStreetMap PBF extracts",
         "coverage_summary": {
-            "packs": [p["pack_id"] for p in pack_reports],
+            "packs": [p["pack_id"] for p in validated_reports],
             "default_startup_packs": default_pack_ids,
+            "unbuilt_state_ids": unbuilt_state_ids or [],
+            "missing_states": unbuilt_state_ids or [],
+            "union_territory_count": len(ut_info),
+            "missing_union_territories": [
+                uid for uid in ut_info.keys() if uid not in {p["pack_id"] for p in validated_reports}
+            ],
+            "cross_state_validated": cross_state_validated,
             "total_nodes_across_packs": total_nodes,
             "total_edges_across_packs": total_edges,
             "total_binary_bytes": total_bytes,
             "total_binary_mb": round(total_bytes / (1024 * 1024), 2),
         },
-        "packs": {p["pack_id"]: p for p in pack_reports},
+        "state_adjacency": adj_map,
+        "union_territories": ut_info,
+        "packs": {p["pack_id"]: _compact_meta_pack(p) for p in validated_reports},
     }
 
-    # Build backward-compatible flat files list for default_pack_ids PLUS full multi-pack manifest
     default_files = []
     manifest_packs = []
-    for p in pack_reports:
+    release_assets = []
+    for p in validated_reports:
         is_def = p["pack_id"] in default_pack_ids
+        r_info = p["files"]["roads"]
+        s_info = p["files"]["spatial"]
+        tr_info = (p["files"] or {}).get("turn_restrictions") or {}
+        r_name = r_info["filename"]
+        s_name = s_info["filename"]
+        r_path = r_info.get("path") or p.get("rel_roads_path") or r_name
+        s_path = s_info.get("path") or p.get("rel_spatial_path") or s_name
+
+        local_r_url = f"/api/offline/graph/{r_path}" if "/" in r_path else f"/api/offline/graph/{r_name}"
+        local_s_url = f"/api/offline/graph/{s_path}" if "/" in s_path else f"/api/offline/graph/{s_name}"
+        gh_r_url = f"{rel_base}/{r_name}" if rel_base else None
+        gh_s_url = f"{rel_base}/{s_name}" if rel_base else None
+
         rf = {
-            "name": p["files"]["roads"]["filename"],
+            "name": r_name,
+            "path": r_path,
             "role": "roads",
             "pack_id": p["pack_id"],
-            "size_bytes": p["files"]["roads"]["size_bytes"],
-            "sha256": p["files"]["roads"]["sha256"],
-            "url": f"/api/offline/graph/{p['files']['roads']['filename']}",
+            "size_bytes": r_info["size_bytes"],
+            "sha256": r_info["sha256"],
+            "url": gh_r_url or local_r_url,
+            "local_url": local_r_url,
         }
         sf = {
-            "name": p["files"]["spatial"]["filename"],
+            "name": s_name,
+            "path": s_path,
             "role": "spatial",
             "pack_id": p["pack_id"],
-            "size_bytes": p["files"]["spatial"]["size_bytes"],
-            "sha256": p["files"]["spatial"]["sha256"],
-            "url": f"/api/offline/graph/{p['files']['spatial']['filename']}",
+            "size_bytes": s_info["size_bytes"],
+            "sha256": s_info["sha256"],
+            "url": gh_s_url or local_s_url,
+            "local_url": local_s_url,
         }
+        if gh_r_url:
+            rf["github_release_url"] = gh_r_url
+            sf["github_release_url"] = gh_s_url
         if is_def:
             default_files.extend([rf, sf])
-        manifest_packs.append(
-            {
-                "pack_id": p["pack_id"],
-                "is_backbone": p["is_backbone"],
-                "default_download": is_def,
-                "bbox": p["bbox"],
-                "num_nodes": p["num_nodes"],
-                "num_edges": p["num_edges"],
-                "total_size_bytes": rf["size_bytes"] + sf["size_bytes"],
-                "files": [rf, sf],
-            }
-        )
 
+        deps = list(p.get("dependencies", []))
+        is_val = bool(p.get("validated", True))
+        adj_info = adj_map.get(p["pack_id"], {})
+        pack_entry = {
+            "pack_id": p["pack_id"],
+            "state": p.get("state", p["pack_id"]),
+            "version": p.get("version", "1.0"),
+            "is_backbone": p["is_backbone"],
+            "default_download": is_def,
+            "validated": is_val,
+            "validation_status": "validated" if is_val else "unvalidated",
+            "available": True,
+            "dependencies": deps,
+            "required_state_packages": deps,
+            "adjacent_states": list(adj_info.keys()) if adj_info else [],
+            "bbox": p["bbox"],
+            "num_nodes": p["num_nodes"],
+            "num_edges": p["num_edges"],
+            "boundary_connection_count": p.get("boundary_connection_count", 0),
+            "turn_restriction_count": p.get("turn_restriction_count", 0),
+            "turn_restrictions_sha256": tr_info.get("sha256"),
+            "topology_summary": p.get("topology_summary", {}),
+            "total_size_bytes": rf["size_bytes"] + sf["size_bytes"],
+            "files": [rf, sf],
+        }
+        if "/" in r_path:
+            pack_entry["metadata_url"] = f"/api/offline/graph/{os.path.dirname(r_path).replace(os.sep, '/')}/metadata.json"
+        manifest_packs.append(pack_entry)
+        release_assets.extend([
+            {"asset_name": r_name, "pack_id": p["pack_id"], "role": "roads", "size_bytes": r_info["size_bytes"], "sha256": r_info["sha256"], "local_rel_path": r_path, "github_url": gh_r_url},
+            {"asset_name": s_name, "pack_id": p["pack_id"], "role": "spatial", "size_bytes": s_info["size_bytes"], "sha256": s_info["sha256"], "local_rel_path": s_path, "github_url": gh_s_url},
+        ])
+
+    missing_uts = [uid for uid in ut_info.keys() if uid not in {p["pack_id"] for p in validated_reports}]
     manifest = {
         "graph_version": graph_version,
+        "source_version": source_version,
         "format_version": FORMAT_VERSION,
         "created_at_utc": now_utc,
         "attribution": metadata["attribution"],
+        "state_only_architecture": not any(p.get("is_backbone") for p in validated_reports),
         "default_pack_ids": default_pack_ids,
+        "unbuilt_state_ids": unbuilt_state_ids or [],
+        "missing_states": unbuilt_state_ids or [],
+        "missing_union_territories": missing_uts,
+        "union_territories": ut_info,
+        "state_adjacency": adj_map,
+        "cross_state_validated": cross_state_validated,
         "total_default_bytes": sum(f["size_bytes"] for f in default_files),
         "total_all_packs_bytes": total_bytes,
         "files": default_files,
         "packs": manifest_packs,
+        "release_assets": release_assets,
     }
 
     meta_path = os.path.join(out_dir, "metadata.json")

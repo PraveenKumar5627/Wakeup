@@ -20,7 +20,7 @@ import urllib.request
 from typing import Optional, Tuple, List, Dict, Any
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, AliasChoices
 
 # Ensure backend directory is in python path for absolute imports regardless of invocation cwd
@@ -28,14 +28,15 @@ _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
-# Initialize Custom Offline A* Routing Engine (Multi-Pack Manifest + Single-Pack Fallback)
+# Initialize Custom Offline A* Routing Engine (Multi-Pack Manifest + State Directories + Single-Pack Fallback)
 _OFFLINE_ROUTER = None
 try:
     _dist_dir = os.path.join(_BACKEND_DIR, "offline_routing", "dist")
     _manifest_json = os.path.join(_dist_dir, "manifest.json")
+    _states_dir = os.path.join(_dist_dir, "states")
     _roads_bin = os.path.join(_dist_dir, "india_roads.bin")
     _spatial_bin = os.path.join(_dist_dir, "india_spatial_index.bin")
-    if os.path.isfile(_manifest_json):
+    if os.path.isfile(_manifest_json) or os.path.isdir(_states_dir):
         from offline_routing.astar_router import AStarRouter
         _candidate_router = AStarRouter(dist_dir=_dist_dir)
         if _candidate_router.is_loaded:
@@ -1273,26 +1274,154 @@ def api_health():
 
 
 # -----------------------------------------------------------------------------
-# 9. Offline India Road Graph Download, Selective Region Selection & Status
+# 9. Offline India Road Graph Download, State Selection, Caching & Releases
 # -----------------------------------------------------------------------------
 OFFLINE_GRAPH_DIR = os.path.join(_BACKEND_DIR, "offline_routing", "dist")
 _ARVG_MAGIC = b"ARVG"
 _ARVS_MAGIC = b"ARVS"
+_MANIFEST_CACHE_TTL_SECONDS = 600.0  # 10-minute backend manifest cache (Render efficiency)
+_MANIFEST_CACHE: Dict[str, Any] = {
+    "data": None,
+    "fetched_at": 0.0,
+    "source": None,
+    "mtime": None,
+}
 
 
-def _load_manifest_dict() -> Dict[str, Any]:
-    manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
-    if not os.path.isfile(manifest_path):
+def clear_offline_manifest_cache() -> None:
+    """Clear the in-memory 10-minute manifest cache (used on manual refresh or tests)."""
+    _MANIFEST_CACHE["data"] = None
+    _MANIFEST_CACHE["fetched_at"] = 0.0
+    _MANIFEST_CACHE["source"] = None
+    _MANIFEST_CACHE["mtime"] = None
+
+
+def _is_binary_proxy_disabled() -> bool:
+    val = os.environ.get("ARRAIVO_DISABLE_BINARY_PROXY", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _decorate_manifest_with_release_urls(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach runtime GitHub Releases or Cloudflare R2 URLs if configured."""
+    base_url = (
+        os.environ.get("ARRAIVO_GITHUB_RELEASE_BASE_URL", "").strip().rstrip("/")
+        or os.environ.get("ARRAIVO_R2_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    )
+    out = json.loads(json.dumps(manifest))
+    if not base_url:
+        return out
+
+    out["github_release_base_url"] = base_url
+    out["release_base_url"] = base_url
+
+    def _patch_file_obj(fobj: Dict[str, Any]) -> None:
+        fname = os.path.basename(str(fobj.get("name", "")))
+        rel_path = str(fobj.get("path") or fname).lstrip("/")
+        if fname:
+            gh_url = f"{base_url}/{fname}"
+            fobj.setdefault("local_url", f"/api/offline/graph/{rel_path}" if "/" in rel_path else f"/api/offline/graph/{fname}")
+            fobj["github_release_url"] = gh_url
+            fobj["url"] = gh_url
+
+    for fobj in out.get("files", []):
+        _patch_file_obj(fobj)
+    for pack in out.get("packs", []):
+        for fobj in pack.get("files", []):
+            _patch_file_obj(fobj)
+    for asset in out.get("release_assets", []):
+        aname = os.path.basename(str(asset.get("asset_name", "")))
+        if aname and not asset.get("github_url"):
+            asset["github_url"] = f"{base_url}/{aname}"
+    return out
+
+
+def _load_manifest_dict(force_refresh: bool = False) -> Tuple[Dict[str, Any], str]:
+    """Load manifest with a 10-minute cache from ARRAIVO_MANIFEST_URL or local dist/manifest.json."""
+    now = time.time()
+    remote_url = os.environ.get("ARRAIVO_MANIFEST_URL", "").strip()
+    local_manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
+
+    if remote_url:
+        if (
+            not force_refresh
+            and _MANIFEST_CACHE["data"] is not None
+            and _MANIFEST_CACHE["source"] == remote_url
+            and (now - float(_MANIFEST_CACHE["fetched_at"])) < _MANIFEST_CACHE_TTL_SECONDS
+        ):
+            return _decorate_manifest_with_release_urls(_MANIFEST_CACHE["data"]), "cache_remote"
+        try:
+            req = urllib.request.Request(
+                remote_url,
+                headers={"User-Agent": "ArraivoBackend/3.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                if resp.status == 200:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    _MANIFEST_CACHE.update({
+                        "data": parsed,
+                        "fetched_at": now,
+                        "source": remote_url,
+                        "mtime": None,
+                    })
+                    return _decorate_manifest_with_release_urls(parsed), "remote_url"
+        except Exception as exc:
+            logging.warning("Remote manifest fetch failed (%s), falling back to cache/local: %s", remote_url, exc)
+            if _MANIFEST_CACHE["data"] is not None and _MANIFEST_CACHE["source"] == remote_url:
+                return _decorate_manifest_with_release_urls(_MANIFEST_CACHE["data"]), "stale_cache_remote"
+
+    if not os.path.isfile(local_manifest_path):
         raise HTTPException(status_code=404, detail="Manifest not found")
+
+    local_mtime = os.path.getmtime(local_manifest_path)
+    if (
+        not force_refresh
+        and _MANIFEST_CACHE["data"] is not None
+        and _MANIFEST_CACHE["source"] == local_manifest_path
+        and _MANIFEST_CACHE["mtime"] == local_mtime
+        and (now - float(_MANIFEST_CACHE["fetched_at"])) < _MANIFEST_CACHE_TTL_SECONDS
+    ):
+        return _decorate_manifest_with_release_urls(_MANIFEST_CACHE["data"]), "cache_local"
+
     try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(local_manifest_path, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Invalid manifest JSON: {exc}")
 
+    _MANIFEST_CACHE.update({
+        "data": parsed,
+        "fetched_at": now,
+        "source": local_manifest_path,
+        "mtime": local_mtime,
+    })
+    return _decorate_manifest_with_release_urls(parsed), "local_file"
 
-def _verify_binary_file_quick(path: str, role: str, expected_size: int, verify_sha: bool = False, expected_sha: str = "") -> Tuple[bool, str]:
-    if not os.path.isfile(path):
+
+def _resolve_manifest_file_path(fobj: Dict[str, Any], pack_id: str = "") -> Optional[str]:
+    """Safely resolve a declared manifest file path (supporting states/<id>/... and legacy root bins)."""
+    base_real = os.path.realpath(OFFLINE_GRAPH_DIR)
+    candidates: List[str] = []
+
+    raw_path = str(fobj.get("path") or "").strip().lstrip("/\\").replace("\\", "/")
+    safe_name = os.path.basename(str(fobj.get("name") or "")).strip()
+    effective_pid = str(fobj.get("pack_id") or pack_id or "").strip()
+
+    if raw_path and ".." not in raw_path.split("/"):
+        candidates.append(os.path.join(OFFLINE_GRAPH_DIR, raw_path.replace("/", os.sep)))
+    if safe_name:
+        if effective_pid:
+            candidates.append(os.path.join(OFFLINE_GRAPH_DIR, "states", effective_pid, safe_name))
+        candidates.append(os.path.join(OFFLINE_GRAPH_DIR, safe_name))
+
+    for cand in candidates:
+        real_cand = os.path.realpath(cand)
+        if real_cand != base_real and real_cand.startswith(base_real + os.sep) and os.path.isfile(real_cand):
+            return real_cand
+    return None
+
+
+def _verify_binary_file_quick(path: Optional[str], role: str, expected_size: int, verify_sha: bool = False, expected_sha: str = "") -> Tuple[bool, str]:
+    if not path or not os.path.isfile(path):
         return False, "missing_file"
     actual_size = os.path.getsize(path)
     if actual_size <= 0:
@@ -1335,6 +1464,229 @@ def _point_in_pack_bbox(lat: float, lng: float, bbox: Dict[str, Any], pad: float
         return False
 
 
+def _bboxes_overlap(b1: Dict[str, Any], b2: Dict[str, Any], pad: float = 0.03) -> bool:
+    try:
+        return not (
+            float(b1["max_lat"]) + pad < float(b2["min_lat"])
+            or float(b2["max_lat"]) + pad < float(b1["min_lat"])
+            or float(b1["max_lng"]) + pad < float(b2["min_lng"])
+            or float(b2["max_lng"]) + pad < float(b1["min_lng"])
+        )
+    except Exception:
+        return False
+
+
+def _lookup_states_for_point(lat: Optional[float], lng: Optional[float]) -> List[str]:
+    if lat is None or lng is None:
+        return []
+    try:
+        from offline_routing.state_boundaries import find_states_containing_point
+        return find_states_containing_point(lat, lng, use_buffer=True)
+    except Exception:
+        return []
+
+
+def _find_corridor_states_bfs(
+    orig_states: List[str],
+    dest_states: List[str],
+    manifest: Dict[str, Any],
+    built_non_bb_states: set,
+) -> Tuple[List[str], bool]:
+    """Compute shortest connecting state chain (origin -> intermediate -> destination) via adjacency/bboxes."""
+    from collections import deque
+
+    if not orig_states or not dest_states:
+        combined = []
+        for s in orig_states + dest_states:
+            if s not in combined:
+                combined.append(s)
+        return combined, bool(combined)
+
+    if set(orig_states) & set(dest_states):
+        common = next(s for s in orig_states if s in dest_states)
+        return [common], True
+
+    geo_nbrs: Dict[str, List[str]] = {}
+    adj_meta = manifest.get("state_adjacency") or {}
+    for sa, mp in adj_meta.items():
+        if isinstance(mp, dict):
+            geo_nbrs.setdefault(sa, [])
+            for sb in mp.keys():
+                if sb not in geo_nbrs[sa]:
+                    geo_nbrs[sa].append(sb)
+    try:
+        from offline_routing.state_boundaries import load_state_boundaries
+        from offline_routing.state_config import BOUNDARIES_FILE
+        if os.path.isfile(BOUNDARIES_FILE):
+            bdata = load_state_boundaries(BOUNDARIES_FILE).get("states", {})
+            sids = list(bdata.keys())
+            for i in range(len(sids)):
+                sa = sids[i]
+                ba = bdata[sa]["bbox"]
+                for j in range(i + 1, len(sids)):
+                    sb = sids[j]
+                    bb = bdata[sb]["bbox"]
+                    if not (
+                        ba["max_lat"] + 0.02 < bb["min_lat"]
+                        or bb["max_lat"] + 0.02 < ba["min_lat"]
+                        or ba["max_lng"] + 0.02 < bb["min_lng"]
+                        or bb["max_lng"] + 0.02 < ba["min_lng"]
+                    ):
+                        geo_nbrs.setdefault(sa, [])
+                        geo_nbrs.setdefault(sb, [])
+                        if sb not in geo_nbrs[sa]:
+                            geo_nbrs[sa].append(sb)
+                        if sa not in geo_nbrs[sb]:
+                            geo_nbrs[sb].append(sa)
+    except Exception:
+        pass
+
+    def _bfs(allowed: Optional[set]) -> Optional[List[str]]:
+        dest_set = set(dest_states)
+        q: deque = deque()
+        seen = set()
+        for s in orig_states:
+            if allowed is None or s in allowed:
+                q.append([s])
+                seen.add(s)
+        while q:
+            path = q.popleft()
+            cur = path[-1]
+            if cur in dest_set:
+                return path
+            for nb in geo_nbrs.get(cur, []):
+                if nb in seen:
+                    continue
+                if allowed is not None and nb not in allowed:
+                    continue
+                seen.add(nb)
+                q.append(path + [nb])
+        return None
+
+    built_chain = _bfs(built_non_bb_states)
+    if built_chain:
+        return built_chain, True
+
+    full_chain = _bfs(None)
+    if full_chain:
+        return full_chain, False
+
+    combined = []
+    for s in orig_states + dest_states:
+        if s not in combined:
+            combined.append(s)
+    return combined, False
+
+
+def _select_pack_ids_detailed(
+    manifest: Dict[str, Any],
+    lat: Optional[float],
+    lng: Optional[float],
+    dest_lat: Optional[float],
+    dest_lng: Optional[float],
+    include_backbone: bool = True,
+) -> Dict[str, Any]:
+    """Select exact minimal state packages (including intermediate corridor states) via official OSM polygons."""
+    packs = manifest.get("packs", [])
+    pack_map = {p.get("pack_id"): p for p in packs if p.get("pack_id")}
+
+    if lat is None and lng is None and dest_lat is None and dest_lng is None:
+        defaults = [pid for pid in manifest.get("default_pack_ids", []) if pid in pack_map]
+        if not defaults and packs:
+            defaults = [packs[0]["pack_id"]]
+        return {
+            "recommended_pack_ids": defaults,
+            "needed_state_ids": defaults,
+            "missing_state_ids": [],
+            "missing_ut_ids": [],
+        }
+
+    orig_states = _lookup_states_for_point(lat, lng)
+    dest_states = _lookup_states_for_point(dest_lat, dest_lng)
+    missing_uts: List[str] = []
+    try:
+        from offline_routing.state_boundaries import find_union_territories_containing_point
+        from offline_routing.state_config import UNION_TERRITORIES_CONFIG
+
+        import logging
+        for pt_la, pt_ln, pt_states in ((lat, lng, orig_states), (dest_lat, dest_lng, dest_states)):
+            if pt_la is not None and pt_ln is not None and not pt_states:
+                ut_hits = find_union_territories_containing_point(pt_la, pt_ln, use_buffer=True)
+                for uid in ut_hits:
+                    ucfg = UNION_TERRITORIES_CONFIG.get(uid)
+                    if ucfg and ucfg.integration_strategy == "multi_enclave_with_host_states":
+                        # Host-enclave UT inside built surrounding state (e.g. Puducherry <-> Tamil Nadu)
+                        for hs in ucfg.adjacent_states:
+                            if hs in pack_map and hs not in pt_states:
+                                pt_states.append(hs)
+                                break
+                    if uid not in pack_map and uid not in missing_uts:
+                        missing_uts.append(uid)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("UT lookup failed in select-packs: %s", exc)
+
+    built_non_bb_set = {pid for pid, p in pack_map.items() if not p.get("is_backbone")}
+
+    needed_states, corridor_connected_in_built = _find_corridor_states_bfs(
+        orig_states, dest_states, manifest, built_non_bb_set
+    )
+
+    built_state_matches = [sid for sid in needed_states if sid in pack_map and not pack_map[sid].get("is_backbone")]
+    missing_states = [sid for sid in needed_states if sid not in pack_map]
+
+    orig_covered_by_built = any(s in built_state_matches for s in orig_states) if (lat is not None and lng is not None) else True
+    dest_covered_by_built = any(s in built_state_matches for s in dest_states) if (dest_lat is not None and dest_lng is not None) else True
+
+    selected: List[str] = list(built_state_matches)
+    fully_covered_directly = (
+        orig_covered_by_built
+        and dest_covered_by_built
+        and not missing_states
+        and bool(selected)
+        and corridor_connected_in_built
+    )
+
+    if not fully_covered_directly:
+        # Check non-backbone legacy regional packs only for points not covered by a built state pack
+        def _add_best_legacy_non_backbone(pt_lat: Optional[float], pt_lng: Optional[float]) -> None:
+            if pt_lat is None or pt_lng is None:
+                return
+            matches = []
+            for p in packs:
+                pid = p.get("pack_id", "")
+                if p.get("is_backbone") or pid in built_state_matches:
+                    continue
+                bbox = p.get("bbox") or {}
+                if _point_in_pack_bbox(pt_lat, pt_lng, bbox):
+                    area = max(0.01, (float(bbox["max_lat"]) - float(bbox["min_lat"])) * (float(bbox["max_lng"]) - float(bbox["min_lng"])))
+                    matches.append((area, pid))
+            matches.sort(key=lambda x: x[0])
+            if matches and matches[0][1] not in selected:
+                selected.append(matches[0][1])
+
+        if not orig_covered_by_built:
+            _add_best_legacy_non_backbone(lat, lng)
+        if not dest_covered_by_built:
+            _add_best_legacy_non_backbone(dest_lat, dest_lng)
+
+        if include_backbone:
+            for p in packs:
+                if p.get("is_backbone") and p.get("pack_id") not in selected:
+                    selected.insert(0, p["pack_id"])
+
+    if not selected and not needed_states and not missing_uts:
+        for pid in manifest.get("default_pack_ids", []):
+            if pid in pack_map and pid not in selected:
+                selected.append(pid)
+
+    return {
+        "recommended_pack_ids": selected,
+        "needed_state_ids": needed_states,
+        "missing_state_ids": missing_states,
+        "missing_ut_ids": missing_uts,
+    }
+
+
 def _select_pack_ids_for_coordinates(
     manifest: Dict[str, Any],
     lat: Optional[float],
@@ -1343,49 +1695,31 @@ def _select_pack_ids_for_coordinates(
     dest_lng: Optional[float],
     include_backbone: bool = True,
 ) -> List[str]:
-    packs = manifest.get("packs", [])
-    selected: List[str] = []
-    if include_backbone:
-        for p in packs:
-            if p.get("is_backbone") and p.get("pack_id") not in selected:
-                selected.append(p["pack_id"])
-
-    def _add_best_regional(pt_lat: Optional[float], pt_lng: Optional[float]):
-        if pt_lat is None or pt_lng is None:
-            return
-        matches = []
-        for p in packs:
-            if p.get("is_backbone"):
-                continue
-            bbox = p.get("bbox") or {}
-            if _point_in_pack_bbox(pt_lat, pt_lng, bbox):
-                area = max(0.01, (float(bbox["max_lat"]) - float(bbox["min_lat"])) * (float(bbox["max_lng"]) - float(bbox["min_lng"])))
-                matches.append((area, p["pack_id"]))
-        matches.sort(key=lambda x: x[0])
-        if matches and matches[0][1] not in selected:
-            selected.append(matches[0][1])
-
-    _add_best_regional(lat, lng)
-    _add_best_regional(dest_lat, dest_lng)
-
-    if not selected:
-        for pid in manifest.get("default_pack_ids", []):
-            if pid not in selected:
-                selected.append(pid)
-    return selected
+    return _select_pack_ids_detailed(
+        manifest, lat, lng, dest_lat, dest_lng, include_backbone=include_backbone
+    )["recommended_pack_ids"]
 
 
-def _allowed_graph_filenames(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    allowed: Dict[str, Dict[str, Any]] = {}
+def _allowed_graph_filenames(manifest: Dict[str, Any]) -> Dict[str, Tuple[Dict[str, Any], str]]:
+    """Map filename OR relative path -> `(file_obj, pack_id)` for all manifest-declared files."""
+    allowed: Dict[str, Tuple[Dict[str, Any], str]] = {}
     for fobj in manifest.get("files", []):
         name = os.path.basename(str(fobj.get("name", "")))
+        rel = str(fobj.get("path") or "").strip().lstrip("/\\").replace("\\", "/")
+        pid = str(fobj.get("pack_id") or "")
         if name:
-            allowed[name] = fobj
+            allowed[name] = (fobj, pid)
+        if rel:
+            allowed[rel] = (fobj, pid)
     for p in manifest.get("packs", []):
+        pid = str(p.get("pack_id") or "")
         for fobj in p.get("files", []):
             name = os.path.basename(str(fobj.get("name", "")))
+            rel = str(fobj.get("path") or "").strip().lstrip("/\\").replace("\\", "/")
             if name:
-                allowed[name] = fobj
+                allowed[name] = (fobj, pid)
+            if rel:
+                allowed[rel] = (fobj, pid)
     return allowed
 
 
@@ -1398,34 +1732,54 @@ def get_graph_manifest(
     dest_lat: Optional[float] = None,
     dest_lng: Optional[float] = None,
     pack_ids: Optional[str] = None,
+    refresh: bool = False,
+    include_backbone: bool = True,
 ):
-    manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
-    if not os.path.isfile(manifest_path):
-        raise HTTPException(status_code=404, detail="Manifest not found")
-    if request.method == "HEAD":
-        size = os.path.getsize(manifest_path)
+    manifest, cache_source = _load_manifest_dict(force_refresh=refresh)
+
+    if lat is None and lng is None and dest_lat is None and dest_lng is None and not pack_ids:
+        payload_bytes = json.dumps(manifest, indent=2).encode("utf-8")
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="application/json",
+                headers={
+                    "Content-Length": str(len(payload_bytes)),
+                    "Accept-Ranges": "bytes",
+                    "X-Manifest-Source": cache_source,
+                    "Cache-Control": "public, max-age=600",
+                },
+            )
         return Response(
+            content=payload_bytes,
             status_code=200,
             media_type="application/json",
-            headers={"Content-Length": str(size), "Accept-Ranges": "bytes"},
+            headers={
+                "X-Manifest-Source": cache_source,
+                "Cache-Control": "public, max-age=600",
+            },
         )
-    if lat is None and lng is None and dest_lat is None and dest_lng is None and not pack_ids:
-        return FileResponse(manifest_path, media_type="application/json")
 
-    manifest = _load_manifest_dict()
     if pack_ids:
         requested = [x.strip() for x in pack_ids.split(",") if x.strip()]
+        sel_detail = {"needed_state_ids": requested, "missing_state_ids": []}
     else:
-        requested = _select_pack_ids_for_coordinates(manifest, lat, lng, dest_lat, dest_lng)
+        sel_detail = _select_pack_ids_detailed(
+            manifest, lat, lng, dest_lat, dest_lng, include_backbone=include_backbone
+        )
+        requested = sel_detail["recommended_pack_ids"]
+
     filtered_packs = [p for p in manifest.get("packs", []) if p.get("pack_id") in requested]
     filtered_files = []
     for p in filtered_packs:
         filtered_files.extend(p.get("files", []))
     out = dict(manifest)
     out["selected_pack_ids"] = requested
+    out["needed_state_ids"] = sel_detail["needed_state_ids"]
+    out["missing_state_ids"] = sel_detail["missing_state_ids"]
     out["packs"] = filtered_packs
     out["files"] = filtered_files
-    return JSONResponse(content=out)
+    return JSONResponse(content=out, headers={"X-Manifest-Source": cache_source})
 
 
 @app.get("/api/offline/graph/select-packs")
@@ -1434,11 +1788,21 @@ def select_regional_graph_packs(
     lng: Optional[float] = None,
     dest_lat: Optional[float] = None,
     dest_lng: Optional[float] = None,
+    installed_packs: Optional[str] = None,
     include_backbone: bool = True,
+    refresh: bool = False,
 ):
-    """Returns selective pack IDs needed for origin/destination coordinates to avoid downloading unused regions."""
-    manifest = _load_manifest_dict()
-    pack_ids = _select_pack_ids_for_coordinates(manifest, lat, lng, dest_lat, dest_lng, include_backbone=include_backbone)
+    """Returns selective pack IDs needed for origin->intermediate->dest corridor, skipping already-installed packs."""
+    manifest, _ = _load_manifest_dict(force_refresh=refresh)
+    sel_detail = _select_pack_ids_detailed(
+        manifest, lat, lng, dest_lat, dest_lng, include_backbone=include_backbone
+    )
+    installed_set = {x.strip() for x in (installed_packs or "").split(",") if x.strip()}
+    required_ids = sel_detail["recommended_pack_ids"]
+    already_installed = [pid for pid in required_ids if pid in installed_set]
+    download_ids = [pid for pid in required_ids if pid not in installed_set]
+    pack_ids = download_ids if installed_packs is not None else required_ids
+
     pack_map = {p["pack_id"]: p for p in manifest.get("packs", [])}
     selected_packs = []
     total_bytes = 0
@@ -1447,20 +1811,39 @@ def select_regional_graph_packs(
         if not p:
             continue
         files_ready = all(
-            os.path.isfile(os.path.join(OFFLINE_GRAPH_DIR, str(f.get("name", ""))))
+            _resolve_manifest_file_path(f, pid) is not None
             for f in p.get("files", [])
         )
         total_bytes += int(p.get("total_size_bytes", 0))
         selected_packs.append({
             "pack_id": pid,
+            "state": p.get("state", pid),
             "is_backbone": bool(p.get("is_backbone", False)),
             "bbox": p.get("bbox"),
+            "adjacent_states": p.get("adjacent_states", []),
             "total_size_bytes": p.get("total_size_bytes", 0),
             "available_on_server": files_ready,
             "files": p.get("files", []),
         })
+    ut_hits: List[str] = []
+    try:
+        from offline_routing.state_boundaries import find_union_territories_containing_point
+        for pt_la, pt_ln in ((lat, lng), (dest_lat, dest_lng)):
+            if pt_la is not None and pt_ln is not None:
+                for uid in find_union_territories_containing_point(pt_la, pt_ln, use_buffer=True):
+                    if uid not in ut_hits:
+                        ut_hits.append(uid)
+    except Exception:
+        pass
     return {
         "recommended_pack_ids": pack_ids,
+        "required_pack_ids": required_ids,
+        "already_installed_pack_ids": already_installed,
+        "download_pack_ids": download_ids,
+        "needed_state_ids": sel_detail["needed_state_ids"],
+        "missing_state_ids": sel_detail["missing_state_ids"],
+        "missing_ut_ids": sel_detail.get("missing_ut_ids", []),
+        "union_territories": ut_hits,
         "total_size_bytes": total_bytes,
         "total_size_mb": round(total_bytes / (1024 * 1024), 2),
         "packs": selected_packs,
@@ -1482,14 +1865,77 @@ def get_graph_metadata(request: Request):
     return FileResponse(meta_path, media_type="application/json")
 
 
+@app.get("/api/offline/graph/states")
+def list_configured_states(refresh: bool = False):
+    """List all 28 configured Indian states + 8 union territories and live built/validated availability."""
+    from offline_routing.state_config import (
+        REQUIRED_STATE_IDS,
+        REQUIRED_UT_IDS,
+        STATES_CONFIG,
+        UNION_TERRITORIES_CONFIG,
+    )
+
+    built_map: Dict[str, Dict[str, Any]] = {}
+    manifest_error = None
+    try:
+        manifest, _ = _load_manifest_dict(force_refresh=refresh)
+        built_map = {p.get("pack_id"): p for p in manifest.get("packs", []) if p.get("pack_id")}
+    except HTTPException as exc:
+        manifest_error = exc.detail
+
+    states_out = []
+    for sid in REQUIRED_STATE_IDS:
+        cfg = STATES_CONFIG[sid]
+        mp = built_map.get(sid)
+        is_built = bool(mp and mp.get("available", True))
+        states_out.append({
+            "state_id": sid,
+            "state_name": cfg.state_name,
+            "iso_code": cfg.iso_code,
+            "osm_relation_id": cfg.osm_relation_id,
+            "default_download": cfg.default_download,
+            "built": is_built,
+            "validated": bool(mp.get("validated", False)) if mp else False,
+            "validation_status": mp.get("validation_status", "validated" if (mp and mp.get("validated")) else "unbuilt") if mp else "unbuilt",
+            "adjacent_states": mp.get("adjacent_states", []) if mp else [],
+            "required_state_packages": mp.get("required_state_packages", []) if mp else [],
+            "turn_restriction_count": mp.get("turn_restriction_count", 0) if mp else 0,
+            "bbox": mp.get("bbox") if mp else None,
+            "total_size_bytes": mp.get("total_size_bytes", 0) if mp else 0,
+            "boundary_connection_count": mp.get("boundary_connection_count", 0) if mp else 0,
+            "files": mp.get("files", []) if mp else [],
+        })
+    uts_out = [
+        {
+            **UNION_TERRITORIES_CONFIG[uid].to_dict(),
+            "built": bool(built_map.get(uid)),
+            "status": "built" if built_map.get(uid) else "planned_or_host_enclave",
+        }
+        for uid in REQUIRED_UT_IDS
+    ]
+    return {
+        "total_configured_states": len(REQUIRED_STATE_IDS),
+        "total_configured_union_territories": len(REQUIRED_UT_IDS),
+        "built_state_count": sum(1 for s in states_out if s["built"]),
+        "unbuilt_state_count": sum(1 for s in states_out if not s["built"]),
+        "manifest_notice": manifest_error,
+        "states": states_out,
+        "union_territories": uts_out,
+    }
+
+
 @app.get("/api/offline/graph/status")
-def get_graph_package_status(verify_sha256: bool = Query(default=False, description="Perform full SHA-256 hash verification of binary packs")):
+def get_graph_package_status(
+    verify_sha256: bool = Query(default=False, description="Perform full SHA-256 hash verification of binary packs"),
+    refresh: bool = Query(default=False, description="Bypass 10-minute manifest cache"),
+):
     """
     Validates actual installed binary graph files on disk against manifest.json
     (existence, exact byte size, ARVG/ARVS v2 headers, and optional SHA-256).
     """
     manifest_path = os.path.join(OFFLINE_GRAPH_DIR, "manifest.json")
-    if not os.path.isfile(manifest_path):
+    has_remote = bool(os.environ.get("ARRAIVO_MANIFEST_URL", "").strip())
+    if not os.path.isfile(manifest_path) and not has_remote:
         return {
             "ready": False,
             "status": "not_built",
@@ -1499,7 +1945,7 @@ def get_graph_package_status(verify_sha256: bool = Query(default=False, descript
             "router_loaded": bool(_OFFLINE_ROUTER and getattr(_OFFLINE_ROUTER, "is_loaded", False)),
         }
     try:
-        manifest = _load_manifest_dict()
+        manifest, cache_source = _load_manifest_dict(force_refresh=refresh)
         packs = manifest.get("packs", [])
         default_ids = set(manifest.get("default_pack_ids", []))
         installed_packs: List[str] = []
@@ -1517,7 +1963,7 @@ def get_graph_package_status(verify_sha256: bool = Query(default=False, descript
             file_errors: Dict[str, str] = {}
             for fo in files:
                 fname = os.path.basename(str(fo.get("name", "")))
-                fpath = os.path.join(OFFLINE_GRAPH_DIR, fname)
+                fpath = _resolve_manifest_file_path(fo, pid)
                 role = fo.get("role", "")
                 exp_sz = int(fo.get("size_bytes", 0))
                 exp_sha = str(fo.get("sha256", ""))
@@ -1529,7 +1975,12 @@ def get_graph_package_status(verify_sha256: bool = Query(default=False, descript
                     file_errors[fname] = reason
             if pack_ok:
                 installed_packs.append(pid)
-                pack_details[pid] = {"status": "installed", "is_backbone": bool(p.get("is_backbone", False))}
+                pack_details[pid] = {
+                    "status": "installed",
+                    "state": p.get("state", pid),
+                    "is_backbone": bool(p.get("is_backbone", False)),
+                    "boundary_connection_count": p.get("boundary_connection_count", 0),
+                }
             elif pack_missing and not any(v != "missing_file" for v in file_errors.values()):
                 missing_packs.append(pid)
                 pack_details[pid] = {"status": "missing", "errors": file_errors}
@@ -1545,9 +1996,13 @@ def get_graph_package_status(verify_sha256: bool = Query(default=False, descript
             "status": "ready" if defaults_ok else ("incomplete" if installed_packs else "missing_binaries"),
             "graph_version": manifest.get("graph_version"),
             "format_version": manifest.get("format_version"),
+            "cache_ttl_seconds": int(_MANIFEST_CACHE_TTL_SECONDS),
+            "manifest_source": cache_source,
+            "binary_proxy_disabled": _is_binary_proxy_disabled(),
             "installed_packs": installed_packs,
             "missing_packs": missing_packs,
             "corrupt_packs": corrupt_packs,
+            "unbuilt_state_ids": manifest.get("unbuilt_state_ids", []),
             "pack_details": pack_details,
             "router_loaded": router_loaded,
             "router_packs": list(_OFFLINE_ROUTER.packs.keys()) if router_loaded else [],
@@ -1570,39 +2025,46 @@ def _stream_file_range(file_path: str, start: int, end: int, chunk_size: int = 1
             yield data
 
 
-@app.api_route("/api/offline/graph/{filename}", methods=["GET", "HEAD"])
-def download_graph_binary(filename: str, request: Request):
-    """
-    Serves any binary graph pack listed in manifest.json (with HEAD and HTTP 206 Range resume support).
-    """
-    safe_name = os.path.basename(filename)
-    if safe_name != filename or ".." in filename or "/" in filename or "\\" in filename:
-        raise HTTPException(status_code=400, detail="Invalid filename")
+def _serve_graph_artifact(
+    target_path: Optional[str],
+    safe_name: str,
+    request: Request,
+    file_entry: Optional[Dict[str, Any]] = None,
+    redirect_to_release: bool = False,
+):
+    ext_url = (file_entry or {}).get("github_release_url")
+    if not ext_url and file_entry:
+        cand_url = str(file_entry.get("url") or "")
+        if cand_url.startswith("http://") or cand_url.startswith("https://"):
+            ext_url = cand_url
 
-    if safe_name in ("india_roads.bin", "india_spatial_index.bin"):
-        direct_path = os.path.join(OFFLINE_GRAPH_DIR, safe_name)
-        if not os.path.isfile(direct_path):
-            raise HTTPException(status_code=404, detail=f"{safe_name} not found")
-        target_path = direct_path
-    else:
-        manifest = _load_manifest_dict()
-        allowed = _allowed_graph_filenames(manifest)
-        if safe_name not in allowed:
-            raise HTTPException(status_code=404, detail=f"{safe_name} not declared in manifest")
-        target_path = os.path.join(OFFLINE_GRAPH_DIR, safe_name)
-        if not os.path.isfile(target_path):
-            raise HTTPException(status_code=404, detail=f"{safe_name} missing on server")
+    if _is_binary_proxy_disabled() and safe_name.endswith(".bin"):
+        if ext_url:
+            return RedirectResponse(url=ext_url, status_code=302)
+        raise HTTPException(
+            status_code=503,
+            detail="Binary proxy disabled on backend; configure GitHub Release external download URL",
+        )
 
+    if redirect_to_release and ext_url:
+        return RedirectResponse(url=ext_url, status_code=302)
+
+    if not target_path or not os.path.isfile(target_path):
+        raise HTTPException(status_code=404, detail=f"{safe_name} missing on server")
+
+    media_type = "application/json" if safe_name.endswith(".json") else "application/octet-stream"
     file_size = os.path.getsize(target_path)
     base_headers = {
         "Accept-Ranges": "bytes",
         "Content-Disposition": f'attachment; filename="{safe_name}"',
     }
+    if ext_url:
+        base_headers["X-GitHub-Release-Url"] = ext_url
 
     if request.method == "HEAD":
         return Response(
             status_code=200,
-            media_type="application/octet-stream",
+            media_type=media_type,
             headers={**base_headers, "Content-Length": str(file_size)},
         )
 
@@ -1613,7 +2075,6 @@ def download_graph_binary(filename: str, request: Request):
             raise HTTPException(status_code=416, detail="Invalid Range header", headers={"Content-Range": f"bytes */{file_size}"})
         start_str, end_str = m.group(1), m.group(2)
         if start_str == "":
-            # Suffix range: last N bytes
             suffix = int(end_str)
             start = max(0, file_size - suffix)
             end = file_size - 1
@@ -1629,7 +2090,7 @@ def download_graph_binary(filename: str, request: Request):
         return StreamingResponse(
             _stream_file_range(target_path, start, end),
             status_code=206,
-            media_type="application/octet-stream",
+            media_type=media_type,
             headers={
                 **base_headers,
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
@@ -1640,9 +2101,67 @@ def download_graph_binary(filename: str, request: Request):
     return StreamingResponse(
         _stream_file_range(target_path, 0, file_size - 1),
         status_code=200,
-        media_type="application/octet-stream",
+        media_type=media_type,
         headers={**base_headers, "Content-Length": str(file_size)},
     )
+
+
+@app.api_route("/api/offline/graph/states/{state_id}/{filename}", methods=["GET", "HEAD"])
+def download_state_graph_file(
+    state_id: str,
+    filename: str,
+    request: Request,
+    redirect: bool = False,
+):
+    """Serves state-specific ARVG/ARVS binaries, metadata.json, or validation_report.json with HTTP 206 resume."""
+    if not re.fullmatch(r"[a-z_]+", state_id):
+        raise HTTPException(status_code=400, detail="Invalid state ID")
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    base_state_dir = os.path.realpath(os.path.join(OFFLINE_GRAPH_DIR, "states", state_id))
+    cand_path = os.path.realpath(os.path.join(base_state_dir, safe_name))
+    if not cand_path.startswith(base_state_dir + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid state file path")
+
+    if safe_name in ("metadata.json", "validation_report.json"):
+        return _serve_graph_artifact(cand_path, safe_name, request, None, redirect_to_release=False)
+
+    manifest, _ = _load_manifest_dict()
+    rel_key = f"states/{state_id}/{safe_name}"
+    allowed = _allowed_graph_filenames(manifest)
+    entry_tuple = allowed.get(rel_key) or allowed.get(safe_name)
+    if not entry_tuple or entry_tuple[1] != state_id:
+        raise HTTPException(status_code=404, detail=f"{rel_key} not declared in manifest")
+
+    fobj, pid = entry_tuple
+    resolved = _resolve_manifest_file_path(fobj, pid)
+    return _serve_graph_artifact(resolved, safe_name, request, fobj, redirect_to_release=redirect)
+
+
+@app.api_route("/api/offline/graph/{filename}", methods=["GET", "HEAD"])
+def download_graph_binary(filename: str, request: Request, redirect: bool = False):
+    """
+    Serves any binary graph pack listed in manifest.json (with HEAD, HTTP 206 Range resume,
+    state-directory path resolution, and optional GitHub Release external redirect).
+    """
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or ".." in filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    if safe_name in ("india_roads.bin", "india_spatial_index.bin"):
+        direct_path = os.path.join(OFFLINE_GRAPH_DIR, safe_name)
+        return _serve_graph_artifact(direct_path, safe_name, request, None, redirect_to_release=False)
+
+    manifest, _ = _load_manifest_dict()
+    allowed = _allowed_graph_filenames(manifest)
+    if safe_name not in allowed:
+        raise HTTPException(status_code=404, detail=f"{safe_name} not declared in manifest")
+
+    fobj, pid = allowed[safe_name]
+    target_path = _resolve_manifest_file_path(fobj, pid)
+    return _serve_graph_artifact(target_path, safe_name, request, fobj, redirect_to_release=redirect)
 
 
 if __name__ == "__main__":
