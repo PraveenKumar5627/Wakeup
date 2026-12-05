@@ -706,3 +706,140 @@ def test_union_territories_boundaries_and_turn_restrictions_checksum(tmp_path):
     )
     assert bad_tr_ref["validated"] is False
     assert bad_tr_ref["binary_checks"]["turn_restrictions_valid"] is False
+
+
+def test_dijkstra_reference_limit_scaling_and_validator_error_telemetry(tmp_path, monkeypatch):
+    from offline_routing import road_pathfinder as rp
+    from offline_routing import state_validator as sv
+    from offline_routing.mapped_pack import MappedGraphPack
+
+    dist_dir, rep_a, _ = _build_two_touching_state_fixture(tmp_path, pack_a="test_limit_a", pack_b="test_limit_b")
+    r_path = str(dist_dir / rep_a["rel_roads_path"])
+    s_path = str(dist_dir / rep_a["rel_spatial_path"])
+
+    pk = MappedGraphPack("test_limit_a", r_path, s_path)
+    try:
+        capped = rp.find_shortest_route(pk, None, 10.880, 76.900, 10.855, 76.845, max_settled_nodes=1)
+        assert capped.valid is False
+        assert capped.error_reason == "search_limit_exceeded"
+        assert capped.settled_nodes == 1
+
+        # Lowering DEFAULT_MAX_SETTLED_NODES simulates large-basin Dijkstra cap when pack exceeds default cap:
+        # reference Dijkstra scales above num_nodes * 2 unless explicit cap passed.
+        monkeypatch.setattr(rp, "DEFAULT_MAX_SETTLED_NODES", 2)
+        a_cap = rp.find_shortest_route(pk, None, 10.880, 76.900, 10.855, 76.845, use_dijkstra_reference=False)
+        d_full = rp.find_shortest_route(pk, None, 10.880, 76.900, 10.855, 76.845, use_dijkstra_reference=True)
+        assert a_cap.valid is False and a_cap.error_reason == "search_limit_exceeded"
+        assert d_full.valid is True and d_full.distance_km is not None
+    finally:
+        pk.close()
+
+    # Ensure state_validator logs BOTH A* and Dijkstra failure reasons instead of blank ""
+    monkeypatch.setitem(sv.STATE_INTERNAL_PROBES, "test_limit_a", [("Test A->B", 10.880, 76.900, 10.855, 76.845)])
+    orig_find = rp.find_shortest_route
+
+    def fake_dijk_limit(*args, **kwargs):
+        if kwargs.get("use_dijkstra_reference"):
+            return rp.PathfinderResult(
+                valid=False,
+                distance_km=None,
+                duration_min=None,
+                duration_text="Unavailable",
+                pack_id="test_limit_a",
+                error_reason="search_limit_exceeded",
+                settled_nodes=1500000,
+            )
+        return orig_find(*args, **kwargs)
+
+    monkeypatch.setattr(sv, "find_shortest_route", fake_dijk_limit)
+    rep = sv.validate_state_package("test_limit_a", r_path, s_path, metadata=rep_a)
+    assert rep["validated"] is False
+    assert any("Dijk=None(search_limit_exceeded)" in err for err in rep["errors"])
+    assert any("Dijk:search_limit_exceeded" in r["error"] for r in rep["routing_checks"]["routes_tested"])
+
+
+def test_uttar_pradesh_validated_pack_routing_and_topology():
+    from offline_routing import road_pathfinder as rp
+    from offline_routing.mapped_pack import MappedGraphPack
+    from offline_routing.map_matcher import GpsMapMatcher
+    from offline_routing.state_boundaries import get_state_boundary_filter
+
+    up_dir = Path(BACKEND_DIR) / "offline_routing" / "dist" / "states" / "uttar_pradesh"
+    roads_p = up_dir / "uttar_pradesh_roads.bin"
+    spatial_p = up_dir / "uttar_pradesh_spatial.bin"
+    meta_p = up_dir / "metadata.json"
+    tr_p = up_dir / "turn_restrictions.json"
+    val_p = up_dir / "validation_report.json"
+    assert all(p.is_file() for p in (roads_p, spatial_p, meta_p, tr_p, val_p)), "Published UP state files must exist"
+
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    val_rep = json.loads(val_p.read_text(encoding="utf-8"))
+    assert val_rep["validated"] is True
+    assert val_rep["errors"] == []
+    assert val_rep["binary_checks"]["sha256_verified"] is True
+    assert val_rep["binary_checks"]["turn_restrictions_valid"] is True
+    assert meta["files"]["turn_restrictions"]["sha256"] == val_rep["binary_checks"]["turn_restrictions_sha256"]
+
+    for r in val_rep["routing_checks"]["routes_tested"]:
+        assert r["valid"] is True and r["diff_km"] <= 0.05, r
+    for b in val_rep["routing_checks"]["border_routes_tested"]:
+        assert b["valid"] is True and b["diff_km"] <= 0.05, b
+
+    pk = MappedGraphPack("uttar_pradesh", str(roads_p), str(spatial_p))
+    matcher = GpsMapMatcher(max_snap_radius_m=800.0)
+    try:
+        # Bidirectional interior UP corridors: A* == Dijkstra
+        for la1, ln1, la2, ln2 in [
+            (26.8467, 80.9462, 26.4499, 80.3319),  # Lucknow -> Kanpur
+            (26.4499, 80.3319, 26.8467, 80.9462),  # Kanpur -> Lucknow
+            (27.1767, 78.0081, 27.4924, 77.6737),  # Agra -> Mathura
+            (27.4924, 77.6737, 27.1767, 78.0081),  # Mathura -> Agra
+            (25.3176, 82.9739, 25.4358, 81.8463),  # Varanasi -> Prayagraj
+        ]:
+            ra = rp.find_shortest_route(pk, matcher, la1, ln1, la2, ln2, use_dijkstra_reference=False, max_snap_radius_m=800.0)
+            rd = rp.find_shortest_route(pk, matcher, la1, ln1, la2, ln2, use_dijkstra_reference=True, max_snap_radius_m=800.0)
+            assert ra.valid and rd.valid
+            assert abs(ra.distance_km - rd.distance_km) <= 0.05
+
+        # Real OSM UP turn restriction enforcement
+        tr_items = json.loads(tr_p.read_text(encoding="utf-8"))
+        assert len(tr_items) > 0
+        sample_tr = tr_items[0]
+        assert pk.is_turn_allowed(int(sample_tr["from_edge_id"]), int(sample_tr["to_edge_id"])) is False
+
+        # Genuine disconnected islands return disconnected_no_path cleanly in A* and Dijkstra
+        m_la = float(pk.nodes[pk.num_nodes // 2]["lat"])
+        m_ln = float(pk.nodes[pk.num_nodes // 2]["lng"])
+        for oid in (350603213, 7069368602):
+            idx = pk.find_node_by_osm_id(oid)
+            assert idx >= 0
+            ra_d = rp.find_shortest_route(pk, matcher, float(pk.nodes[idx]["lat"]), float(pk.nodes[idx]["lng"]), m_la, m_ln, use_dijkstra_reference=False, max_snap_radius_m=800.0)
+            rd_d = rp.find_shortest_route(pk, matcher, float(pk.nodes[idx]["lat"]), float(pk.nodes[idx]["lng"]), m_la, m_ln, use_dijkstra_reference=True, max_snap_radius_m=800.0)
+            assert not ra_d.valid and ra_d.error_reason == "disconnected_no_path"
+            assert not rd_d.valid and rd_d.error_reason == "disconnected_no_path"
+
+        # Verify shared border overlap preserved against Rajasthan, Haryana, MP, Uttarakhand
+        lats = np.asarray(pk.nodes["lat"])
+        lngs = np.asarray(pk.nodes["lng"])
+        for nbr in ("uttarakhand", "haryana", "madhya_pradesh", "bihar"):
+            bf = get_state_boundary_filter(nbr, 600.0)
+            mask = (lats >= bf.min_lat) & (lats <= bf.max_lat) & (lngs >= bf.min_lng) & (lngs <= bf.max_lng)
+            assert any(bf.strictly_inside(float(la), float(ln)) for la, ln in zip(lats[mask][::20].tolist(), lngs[mask][::20].tolist()))
+    finally:
+        pk.close()
+
+    # Real multi-state bridge across built states (UP Comp #1 Niwari salient -> Jhansi via Madhya Pradesh, Agra -> Jaipur, Varanasi -> Patna)
+    dist_real = str(Path(BACKEND_DIR) / "offline_routing" / "dist")
+    real_router = AStarRouter(dist_dir=dist_real, lazy_load=True)
+    try:
+        salient_res = real_router.route_astar(25.412533, 78.663483, 25.4484, 78.5685)
+        assert salient_res.success is True
+        assert "madhya_pradesh" in salient_res.pack_id
+        agra_jpr = real_router.route_astar(27.1767, 78.0081, 26.9124, 75.7873)
+        assert agra_jpr.success is True
+        assert agra_jpr.pack_id == "uttar_pradesh+rajasthan"
+        var_pat = real_router.route_astar(25.3176, 82.9739, 25.5941, 85.1376)
+        assert var_pat.success is True
+        assert var_pat.pack_id == "uttar_pradesh+bihar"
+    finally:
+        real_router.close()

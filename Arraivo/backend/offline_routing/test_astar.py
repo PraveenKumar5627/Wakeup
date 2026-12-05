@@ -33,7 +33,12 @@ def run_tests():
         ("Bengaluru to Mysuru", 12.9716, 77.5946, 12.2958, 76.6394),
         # 4. Goa Internal
         ("Panaji to Margao", 15.4909, 73.8278, 15.2832, 73.9862),
-        # 5. Cross-State Direct (zero india_backbone!)
+        # 5. Uttar Pradesh Internal & Neighbor Bridges (zero india_backbone!)
+        ("Lucknow to Kanpur (UP)", 26.8467, 80.9462, 26.4499, 80.3319),
+        ("Barua Sagar UP to Jhansi UP via MP (UP->MP->UP)", 25.412533, 78.663483, 25.4484, 78.5685),
+        ("Agra to Jaipur (UP->RJ)", 27.1767, 78.0081, 26.9124, 75.7873),
+        ("Varanasi to Patna (UP->BR)", 25.3176, 82.9739, 25.5941, 85.1376),
+        # 6. South Cross-State Direct (zero india_backbone!)
         ("Chennai to Bengaluru (TN->KA)", 13.0827, 80.2707, 12.9716, 77.5946),
         ("Coimbatore to Kochi (TN->KL)", 11.0168, 76.9558, 9.9312, 76.2673),
         ("Hubballi to Panaji (KA->GA)", 15.3647, 75.1240, 15.4909, 73.8278),
@@ -69,14 +74,27 @@ def run_tests():
         print(f"       Calc Time: {calc_time_ms:.2f} ms | Route Type: {res.route_type}")
         print(f"       Geometry Vertices: {len(res.coordinates)} | Cumulative Points: {len(res.cumulative_remaining_km)}\n")
 
-    # Verify unbuilt state returns explicit missing_state_pack error cleanly (never Haversine)
-    unbuilt = router.route_astar(13.0827, 80.2707, 17.3850, 78.4867)  # Chennai -> Hyderabad (Telangana unbuilt)
-    unbuilt_ok = (not unbuilt.success) and unbuilt.distance_km is None and unbuilt.error_reason == "missing_state_pack:telangana"
-    if not unbuilt_ok:
-        all_passed = False
-    print(f"[{'PASSED' if unbuilt_ok else 'FAILED'}] Unbuilt Telangana check: success={unbuilt.success}, reason={unbuilt.error_reason}")
+        # Verify built West Bengal supports cross-state routing
+    wb_route = router.route_astar(
+        26.8467, 80.9462, 22.5726, 88.3639
+    )
 
-    # Out-of-coverage point must return success=False and route_type='unavailable'
+    wb_ok = (
+        wb_route.success
+        and wb_route.distance_km is not None
+        and wb_route.distance_km > 0
+    )
+
+    if not wb_ok:
+        all_passed = False
+
+    print(
+        f"[{'PASSED' if wb_ok else 'FAILED'}] "
+        f"Lucknow -> Kolkata: "
+        f"success={wb_route.success}, "
+        f"distance={wb_route.distance_km}, "
+        f"pack={wb_route.pack_id}"
+    )    # Out-of-coverage point must return success=False and route_type='unavailable'
     oob = router.route_astar(0.0, 0.0, 13.0827, 80.2707)
     oob_ok = (not oob.success) and (oob.distance_km is None) and (oob.route_type == "unavailable")
     if not oob_ok:

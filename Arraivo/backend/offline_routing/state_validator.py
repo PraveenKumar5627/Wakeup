@@ -383,6 +383,16 @@ def validate_state_package(
             d_res = find_shortest_route(pack, matcher, s_la, s_ln, d_la, d_ln, use_dijkstra_reference=True, max_snap_radius_m=800.0)
             diff_km = round(abs((a_res.distance_km or 0.0) - (d_res.distance_km or 0.0)), 3) if (a_res.valid and d_res.valid) else None
             ok = bool(a_res.valid and d_res.valid and diff_km is not None and diff_km <= 0.05)
+            err_detail = ""
+            if not ok:
+                err_parts = []
+                if a_res.error_reason:
+                    err_parts.append(f"A*:{a_res.error_reason}")
+                if d_res.error_reason:
+                    err_parts.append(f"Dijk:{d_res.error_reason}")
+                if not err_parts and diff_km is not None:
+                    err_parts.append(f"diff_km={diff_km}")
+                err_detail = "; ".join(err_parts)
             routing_checks["routes_tested"].append({
                 "label": label,
                 "valid": ok,
@@ -390,10 +400,16 @@ def validate_state_package(
                 "dijkstra_km": d_res.distance_km,
                 "diff_km": diff_km,
                 "settled_nodes": a_res.settled_nodes,
-                "error": a_res.error_reason if not ok else "",
+                "dijkstra_settled": d_res.settled_nodes,
+                "dijkstra_error": d_res.error_reason if not d_res.valid else "",
+                "error": err_detail,
             })
             if not ok:
-                errors.append(f"Internal route validation failed for {label}: A*={a_res.distance_km}({a_res.error_reason}) vs Dijk={d_res.distance_km}")
+                errors.append(
+                    f"Internal route validation failed for {label}: "
+                    f"A*={a_res.distance_km}({a_res.error_reason}) vs "
+                    f"Dijk={d_res.distance_km}({d_res.error_reason})"
+                )
 
         # Turn restrictions integrity & graph-reference validation (turn_restrictions.json)
         tr_path = os.path.join(os.path.dirname(roads_path), "turn_restrictions.json")
@@ -420,7 +436,6 @@ def validate_state_package(
                         "no_left_turn", "no_right_turn", "no_straight_on", "no_u_turn",
                         "no_entry", "only_left_turn", "only_right_turn", "only_straight_on",
                     }
-                    checked_enforce = False
                     for ti, item in enumerate(tr_items):
                         fe = int(item.get("from_edge_id", -1))
                         te = int(item.get("to_edge_id", -1))
@@ -432,10 +447,12 @@ def validate_state_package(
                             raise ValueError(f"Out-of-range edge/node index in turn restriction {ti}")
                         if int(edges["target_idx"][fe]) != vn or pack.get_edge_u(te) != vn:
                             raise ValueError(f"Broken CSR topology linkage in turn restriction {ti}")
-                        if not checked_enforce and rk.startswith("no_"):
+                        if rk.startswith("no_"):
                             if pack.is_turn_allowed(fe, te):
                                 raise ValueError(f"Runtime turn restriction failed to block {fe}->{te}")
-                            checked_enforce = True
+                        elif rk.startswith("only_"):
+                            if te not in pack.mandatory_turns.get(fe, set()):
+                                raise ValueError(f"Runtime mandatory turn restriction missing {fe}->{te}")
                 except Exception as tr_exc:
                     binary_checks["turn_restrictions_valid"] = False
                     errors.append(f"turn_restrictions.json validation failed: {tr_exc}")
@@ -448,16 +465,29 @@ def validate_state_package(
                 d_b = find_shortest_route(pack, matcher, m_lat, m_lng, b_la, b_ln, use_dijkstra_reference=True, max_snap_radius_m=800.0)
                 diff_b = round(abs((a_b.distance_km or 0.0) - (d_b.distance_km or 0.0)), 3) if (a_b.valid and d_b.valid) else None
                 b_ok = bool(a_b.valid and d_b.valid and diff_b is not None and diff_b <= 0.05)
+                err_b = ""
+                if not b_ok:
+                    bp = []
+                    if a_b.error_reason:
+                        bp.append(f"A*:{a_b.error_reason}")
+                    if d_b.error_reason:
+                        bp.append(f"Dijk:{d_b.error_reason}")
+                    if not bp and diff_b is not None:
+                        bp.append(f"diff_km={diff_b}")
+                    err_b = "; ".join(bp)
                 routing_checks["border_routes_tested"].append({
                     "boundary_id": bpt.get("boundary_id"),
                     "valid": b_ok,
                     "astar_km": a_b.distance_km,
                     "dijkstra_km": d_b.distance_km,
                     "diff_km": diff_b,
-                    "error": a_b.error_reason if not b_ok else "",
+                    "astar_settled": a_b.settled_nodes,
+                    "dijkstra_settled": d_b.settled_nodes,
+                    "dijkstra_error": d_b.error_reason if not d_b.valid else "",
+                    "error": err_b,
                 })
                 if not b_ok:
-                    warnings.append(f"Border probe {bpt.get('boundary_id')} unreachable from sample centroid ({a_b.error_reason})")
+                    warnings.append(f"Border probe {bpt.get('boundary_id')} unreachable from sample centroid ({err_b})")
 
     except Exception as exc:
         errors.append(f"Pack validation exception: {exc}")

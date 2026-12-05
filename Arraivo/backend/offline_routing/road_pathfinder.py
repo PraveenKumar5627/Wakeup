@@ -100,6 +100,7 @@ def find_shortest_route(
     bearing_deg: Optional[float] = None,
     use_dijkstra_reference: bool = False,
     max_snap_radius_m: float = DEFAULT_SNAP_RADIUS_M,
+    max_settled_nodes: Optional[int] = None,
 ) -> PathfinderResult:
     if pack is None or pack.closed:
         return PathfinderResult(valid=False, distance_km=None, duration_min=None, duration_text="Unavailable", error_reason="graph_not_loaded")
@@ -139,7 +140,13 @@ def find_shortest_route(
         return PathfinderResult(valid=False, distance_km=None, duration_min=None, duration_text="Unavailable", pack_id=pack.pack_id, error_reason=f"dest_{d_match.status.value}")
 
     return route_between_candidates(
-        pack, s_match.candidates, d_match.candidates, dest_lat, dest_lng, use_dijkstra_reference
+        pack,
+        s_match.candidates,
+        d_match.candidates,
+        dest_lat,
+        dest_lng,
+        use_dijkstra_reference,
+        max_settled_nodes=max_settled_nodes,
     )
 
 
@@ -150,9 +157,18 @@ def route_between_candidates(
     dest_lat: float,
     dest_lng: float,
     use_dijkstra_reference: bool = False,
+    max_settled_nodes: Optional[int] = None,
 ) -> PathfinderResult:
     if not start_cands or not dest_cands:
         return PathfinderResult(valid=False, distance_km=None, duration_min=None, duration_text="Unavailable", pack_id=pack.pack_id, error_reason="no_candidates")
+
+    if max_settled_nodes is not None:
+        settled_limit = max(1, int(max_settled_nodes))
+    elif use_dijkstra_reference:
+        # Full-graph Dijkstra verification expands radially across dense basins (>1.5M nodes in large states like UP)
+        settled_limit = max(DEFAULT_MAX_SETTLED_NODES, int(pack.num_nodes) * 2 + 250_000)
+    else:
+        settled_limit = DEFAULT_MAX_SETTLED_NODES
 
     best_direct_dist = float("inf")
     best_direct_dur = 0.0
@@ -267,7 +283,7 @@ def route_between_candidates(
                     goal_is_direct = False
                     heapq.heappush(pq, (total_d, total_d, -2, -1, di))
 
-        if settled >= DEFAULT_MAX_SETTLED_NODES:
+        if settled >= settled_limit:
             return PathfinderResult(valid=False, distance_km=None, duration_min=None, duration_text="Unavailable", pack_id=pack.pack_id, error_reason="search_limit_exceeded", settled_nodes=settled)
 
         e_start = _UNPACK_U32(roads_mm, offsets_base + u * 4)[0]

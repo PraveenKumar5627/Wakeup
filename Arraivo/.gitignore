@@ -4,6 +4,12 @@ node_modules/
 # Build files
 dist/
 
+# Allow only offline graph manifest and metadata in Git
+!backend/offline_routing/dist/
+backend/offline_routing/dist/*
+!backend/offline_routing/dist/manifest.json
+!backend/offline_routing/dist/metadata.json
+
 # Environment variables
 .env
 .env.*

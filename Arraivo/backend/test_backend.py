@@ -416,7 +416,7 @@ def test_offline_graph_manifest_and_selective_packs():
     assert "source_version" in manifest
     assert len(manifest.get("union_territories", {})) == 8
     pack_ids = [p["pack_id"] for p in manifest["packs"]]
-    for expected_pid in ("tamil_nadu", "kerala", "karnataka", "goa"):
+    for expected_pid in ("tamil_nadu", "kerala", "karnataka", "goa", "uttar_pradesh"):
         assert expected_pid in pack_ids
     # Legacy composite/backbone packages must NOT be active in state-only manifest
     for legacy_pid in ("india_backbone", "south_tn_kl", "north_east"):
@@ -434,16 +434,25 @@ def test_offline_graph_manifest_and_selective_packs():
     assert sel_goa["already_installed_pack_ids"] == ["tamil_nadu"]
     assert sel_goa["download_pack_ids"] == ["karnataka", "goa"]
 
-    # Unbuilt North India Delhi (UT) -> Agra (UP) reports missing UT + missing state cleanly
-    sel_north = client.get("/api/offline/graph/select-packs?lat=28.6139&lng=77.2090&dest_lat=27.1767&dest_lng=78.0081").json()
-    assert sel_north["recommended_pack_ids"] == []
-    assert "uttar_pradesh" in sel_north["missing_state_ids"]
-    assert "delhi" in sel_north["missing_ut_ids"]
+    # Built Agra (UP) + Unbuilt Delhi (UT): recommends uttar_pradesh and reports missing delhi UT
+    sel_up = client.get("/api/offline/graph/select-packs?lat=28.6139&lng=77.2090&dest_lat=27.1767&dest_lng=78.0081").json()
+    assert "uttar_pradesh" in sel_up["recommended_pack_ids"]
+    assert "uttar_pradesh" not in sel_up["missing_state_ids"]
+    assert "delhi" in sel_up["missing_ut_ids"]
+
+    # Unbuilt Port Blair (Andaman UT) & Unbuilt West Bengal (Kolkata) report missing states/UTs cleanly
+    sel_wb = client.get("/api/offline/graph/select-packs?lat=22.5726&lng=88.3639&dest_lat=22.0667&dest_lng=88.0698").json()
+    assert sel_wb["recommended_pack_ids"] == []
+    assert "west_bengal" in sel_wb["missing_state_ids"]
+
+    sel_an = client.get("/api/offline/graph/select-packs?lat=11.6234&lng=92.7265&dest_lat=11.6600&dest_lng=92.7400").json()
+    assert sel_an["recommended_pack_ids"] == []
+    assert "andaman_nicobar" in sel_an["missing_ut_ids"]
 
     status = client.get("/api/offline/graph/status?verify_sha256=true").json()
     assert status["ready"] is True
     assert status["router_loaded"] is True
-    assert set(status["installed_packs"]) >= {"tamil_nadu", "kerala", "karnataka", "goa"}
+    assert set(status["installed_packs"]) >= {"tamil_nadu", "kerala", "karnataka", "goa", "uttar_pradesh"}
     assert status["corrupt_packs"] == []
 
 

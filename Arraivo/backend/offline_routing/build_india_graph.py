@@ -23,6 +23,7 @@ if BACKEND_DIR not in sys.path:
 
 from offline_routing.osm_graph_compiler import (
     BACKBONE_HIGHWAYS,
+    TYPE_TO_HIGHWAY_NAME,
     compile_pbf_pack,
     write_manifest_and_metadata,
 )
@@ -233,7 +234,162 @@ def _atomic_promote_staging(staging_dir: str, target_dir: str, filenames: List[s
     shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def build_state_pack(cfg: StatePackConfig, force: bool = False) -> Tuple[Dict[str, Any], bool]:
+def _reconstruct_staged_report(cfg: StatePackConfig) -> Optional[Dict[str, Any]]:
+    """Reconstruct complete pack metadata from validated-pending `.staging` binaries without recompiling PBF."""
+    staging_dir = os.path.join(cfg.output_dir, ".staging")
+    staging_roads = os.path.join(staging_dir, cfg.roads_filename)
+    staging_spatial = os.path.join(staging_dir, cfg.spatial_filename)
+    staging_tr = os.path.join(staging_dir, "turn_restrictions.json")
+    staging_meta = os.path.join(staging_dir, cfg.metadata_filename)
+    if not (os.path.isfile(staging_roads) and os.path.isfile(staging_spatial)):
+        return None
+
+    if os.path.isfile(staging_meta):
+        try:
+            with open(staging_meta, "r", encoding="utf-8") as mf:
+                existing_meta = json.load(mf)
+            if existing_meta.get("pack_id") == cfg.state_id and existing_meta.get("boundary_connections"):
+                if os.path.isfile(staging_tr) and "turn_restrictions" not in existing_meta:
+                    with open(staging_tr, "r", encoding="utf-8") as tf:
+                        existing_meta["turn_restrictions"] = json.load(tf)
+                return existing_meta
+        except Exception:
+            pass
+
+    import numpy as np
+    from offline_routing.mapped_pack import MappedGraphPack
+
+    pk = MappedGraphPack(cfg.state_id, staging_roads, staging_spatial)
+    try:
+        bf = get_state_boundary_filter(cfg.state_id, boundary_overlap_m=cfg.boundary_overlap_m)
+        lats = np.asarray(pk.nodes["lat"]).tolist()
+        lngs = np.asarray(pk.nodes["lng"]).tolist()
+        osm_ids = np.asarray(pk.nodes["osm_id"]).tolist()
+
+        inside_flags = bytearray(pk.num_nodes)
+        cell_id_fn = bf._cell_id
+        cell_state = bf._cell_state
+        ray_cast = bf._strict_ray_cast
+        for i in range(pk.num_nodes):
+            cid = cell_id_fn(lats[i], lngs[i])
+            if cid >= 0:
+                st = cell_state[cid]
+                if st == bf.CELL_INSIDE or (st != bf.CELL_OUTSIDE and ray_cast(lats[i], lngs[i])):
+                    inside_flags[i] = 1
+
+        csr = np.asarray(pk.csr_offsets).tolist()
+        targets = np.asarray(pk.edges["target_idx"]).tolist()
+        hws = np.asarray(pk.edges["hw_type"]).tolist()
+        raw_boundary_hw: Dict[int, int] = {}
+        clipped_border_edges = 0
+        for u in range(pk.num_nodes):
+            u_in = inside_flags[u]
+            for ei in range(csr[u], csr[u + 1]):
+                v = targets[ei]
+                v_in = inside_flags[v]
+                if u_in != v_in or (not u_in and not v_in):
+                    clipped_border_edges += 1
+                    ht = hws[ei]
+                    if ht < raw_boundary_hw.get(u, 99):
+                        raw_boundary_hw[u] = ht
+                    if ht < raw_boundary_hw.get(v, 99):
+                        raw_boundary_hw[v] = ht
+
+        boundary_connections = []
+        for nidx, m_hw in raw_boundary_hw.items():
+            oid = osm_ids[nidx]
+            boundary_connections.append({
+                "boundary_id": f"osm_{oid}",
+                "osm_id": int(oid),
+                "node_idx": int(nidx),
+                "lat": round(float(lats[nidx]), 6),
+                "lng": round(float(lngs[nidx]), 6),
+                "hw_type": int(m_hw),
+            })
+        boundary_connections.sort(key=lambda b: (b["hw_type"], b["osm_id"]))
+
+        edges_arr = pk.edges
+        lens = np.asarray(edges_arr["length_m"])
+        flags_arr = np.asarray(edges_arr["flags"])
+        res_arr = np.asarray(edges_arr["reserved"])
+        hw_arr = np.asarray(edges_arr["hw_type"])
+        ow_arr = np.asarray(edges_arr["oneway"])
+        fwd_km = float(np.sum(lens[ow_arr == 1], dtype=np.float64)) / 1000.0
+        bi_km = float(np.sum(lens[ow_arr == 0], dtype=np.float64)) / 2000.0
+        hw_counts = {
+            TYPE_TO_HIGHWAY_NAME[k]: int(np.count_nonzero(hw_arr == k))
+            for k in sorted(TYPE_TO_HIGHWAY_NAME.keys())
+            if int(np.count_nonzero(hw_arr == k)) > 0
+        }
+
+        tr_list: List[Dict[str, Any]] = []
+        if os.path.isfile(staging_tr):
+            with open(staging_tr, "r", encoding="utf-8") as tf:
+                tr_list = json.load(tf)
+
+        roads_sha = compute_sha256(staging_roads)
+        spatial_sha = compute_sha256(staging_spatial)
+        return {
+            "pack_id": cfg.state_id,
+            "state": cfg.state_name,
+            "version": "1.0",
+            "roads_file": cfg.roads_filename,
+            "spatial_file": cfg.spatial_filename,
+            "output_rel_dir": cfg.output_rel_dir,
+            "rel_roads_path": f"{cfg.output_rel_dir}/{cfg.roads_filename}",
+            "rel_spatial_path": f"{cfg.output_rel_dir}/{cfg.spatial_filename}",
+            "format_version": 2,
+            "is_backbone": False,
+            "boundary_overlap_m": cfg.boundary_overlap_m,
+            "num_nodes": pk.num_nodes,
+            "num_edges": pk.num_edges,
+            "num_geom_points": pk.num_geom,
+            "approx_centerline_km": round(fwd_km + bi_km, 1),
+            "bbox": {
+                "min_lat": round(pk.min_lat, 5),
+                "min_lng": round(pk.min_lng, 5),
+                "max_lat": round(pk.max_lat, 5),
+                "max_lng": round(pk.max_lng, 5),
+            },
+            "spatial_grid": {
+                "cell_size_deg": round(pk.cell_size_deg, 6),
+                "rows": pk.rows,
+                "cols": pk.cols,
+                "total_entries": pk.total_entries,
+            },
+            "topology_summary": {
+                "bridge_edges": int(np.count_nonzero((flags_arr & 8) != 0)),
+                "tunnel_edges": int(np.count_nonzero((flags_arr & 16) != 0)),
+                "layered_edges": int(np.count_nonzero(res_arr != 0)),
+                "turn_restriction_count": len(tr_list),
+                "clipped_border_edges": clipped_border_edges,
+                "border_edge_share": round(clipped_border_edges / max(1, pk.num_edges), 5),
+            },
+            "boundary_connection_count": len(boundary_connections),
+            "boundary_connections": boundary_connections,
+            "turn_restriction_count": len(tr_list),
+            "turn_restrictions": tr_list,
+            "highway_way_counts": hw_counts,
+            "files": {
+                "roads": {
+                    "filename": cfg.roads_filename,
+                    "path": f"{cfg.output_rel_dir}/{cfg.roads_filename}",
+                    "size_bytes": os.path.getsize(staging_roads),
+                    "sha256": roads_sha,
+                },
+                "spatial": {
+                    "filename": cfg.spatial_filename,
+                    "path": f"{cfg.output_rel_dir}/{cfg.spatial_filename}",
+                    "size_bytes": os.path.getsize(staging_spatial),
+                    "sha256": spatial_sha,
+                },
+            },
+        }
+    finally:
+        pk.close()
+
+
+def build_state_pack(cfg: StatePackConfig, force: bool = False, resume_staging: bool = False) -> Tuple[Dict[str, Any], bool]:
     """Build (or reuse if valid and not forced) a single Indian state graph pack.
 
     Returns `(report, skipped_rebuild)`.
@@ -249,47 +405,60 @@ def build_state_pack(cfg: StatePackConfig, force: bool = False) -> Tuple[Dict[st
             )
             return existing, True
 
-    pbf_paths = cfg.resolve_source_pbfs()
-    boundary_filter = get_state_boundary_filter(cfg.state_id, boundary_overlap_m=cfg.boundary_overlap_m)
-
-    os.makedirs(cfg.output_dir, exist_ok=True)
     staging_dir = os.path.join(cfg.output_dir, ".staging")
-    if os.path.exists(staging_dir):
-        shutil.rmtree(staging_dir, ignore_errors=True)
-    os.makedirs(staging_dir, exist_ok=True)
+    report = None
+    if resume_staging and not force:
+        report = _reconstruct_staged_report(cfg)
+        if report is not None:
+            print(
+                f"\n[build_india_graph] Resuming existing '.staging' artifacts for '{cfg.state_id}' "
+                f"(nodes={report['num_nodes']:,}, edges={report['num_edges']:,}, "
+                f"borders={report.get('boundary_connection_count', 0):,}) without recompiling PBF...",
+                flush=True,
+            )
 
-    print(
-        f"\n[build_india_graph] Compiling state '{cfg.state_id}' ({cfg.state_name}) "
-        f"from {[os.path.basename(p) for p in pbf_paths]} "
-        f"(overlap={cfg.boundary_overlap_m}m, cell={cfg.cell_size_deg}deg)...",
-        flush=True,
-    )
+    if report is None:
+        pbf_paths = cfg.resolve_source_pbfs()
+        boundary_filter = get_state_boundary_filter(cfg.state_id, boundary_overlap_m=cfg.boundary_overlap_m)
 
-    report = compile_pbf_pack(
-        pack_id=cfg.state_id,
-        pbf_paths=pbf_paths,
-        out_dir=staging_dir,
-        roads_filename=cfg.roads_filename,
-        spatial_filename=cfg.spatial_filename,
-        highway_whitelist=None,
-        bbox_clip=None,
-        cell_size_deg=cfg.cell_size_deg,
-        is_backbone=False,
-        simplify_tolerance_m=cfg.simplify_tolerance_m,
-        boundary_filter=boundary_filter,
-        state_name=cfg.state_name,
-        boundary_overlap_m=cfg.boundary_overlap_m,
-        pack_version="1.0",
-        output_rel_dir=cfg.output_rel_dir,
-    )
+        os.makedirs(cfg.output_dir, exist_ok=True)
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        os.makedirs(staging_dir, exist_ok=True)
+
+        print(
+            f"\n[build_india_graph] Compiling state '{cfg.state_id}' ({cfg.state_name}) "
+            f"from {[os.path.basename(p) for p in pbf_paths]} "
+            f"(overlap={cfg.boundary_overlap_m}m, cell={cfg.cell_size_deg}deg)...",
+            flush=True,
+        )
+
+        report = compile_pbf_pack(
+            pack_id=cfg.state_id,
+            pbf_paths=pbf_paths,
+            out_dir=staging_dir,
+            roads_filename=cfg.roads_filename,
+            spatial_filename=cfg.spatial_filename,
+            highway_whitelist=None,
+            bbox_clip=None,
+            cell_size_deg=cfg.cell_size_deg,
+            is_backbone=False,
+            simplify_tolerance_m=cfg.simplify_tolerance_m,
+            boundary_filter=boundary_filter,
+            state_name=cfg.state_name,
+            boundary_overlap_m=cfg.boundary_overlap_m,
+            pack_version="1.0",
+            output_rel_dir=cfg.output_rel_dir,
+        )
     report["iso_code"] = cfg.iso_code
     report["osm_relation_id"] = cfg.osm_relation_id
     report["dependencies"] = []
 
     turn_restrictions_list = report.pop("turn_restrictions", [])
     staging_tr_path = os.path.join(staging_dir, "turn_restrictions.json")
-    with open(staging_tr_path, "w", encoding="utf-8") as trf:
-        json.dump(turn_restrictions_list, trf, indent=2)
+    if not os.path.isfile(staging_tr_path) or not resume_staging:
+        with open(staging_tr_path, "w", encoding="utf-8") as trf:
+            json.dump(turn_restrictions_list, trf, indent=2)
     tr_sha = compute_sha256(staging_tr_path)
     tr_sz = os.path.getsize(staging_tr_path)
     report["files"]["turn_restrictions"] = {
@@ -302,6 +471,10 @@ def build_state_pack(cfg: StatePackConfig, force: bool = False) -> Tuple[Dict[st
     staging_roads = os.path.join(staging_dir, cfg.roads_filename)
     staging_spatial = os.path.join(staging_dir, cfg.spatial_filename)
     staging_val_path = os.path.join(staging_dir, "validation_report.json")
+    staging_meta_path = os.path.join(staging_dir, cfg.metadata_filename)
+    report["validated"] = False
+    with open(staging_meta_path, "w", encoding="utf-8") as mf:
+        json.dump(report, mf, indent=2)
 
     print(f"[build_india_graph] Validating staged binaries for '{cfg.state_id}'...", flush=True)
     val_report = validate_state_package(
@@ -624,6 +797,7 @@ def build_all_packs(
     *,
     force: bool = False,
     validate_only: bool = False,
+    resume_staging: bool = False,
     include_legacy: bool = False,
     github_release_base_url: Optional[str] = None,
     graph_version: str = "3.0.0",
@@ -671,7 +845,7 @@ def build_all_packs(
             reports_by_id[sid] = revalidate_state_pack(STATES_CONFIG[sid])
             skipped_states.append(sid)
         else:
-            rep, skipped = build_state_pack(STATES_CONFIG[sid], force=force)
+            rep, skipped = build_state_pack(STATES_CONFIG[sid], force=force, resume_staging=resume_staging)
             reports_by_id[sid] = rep
             if skipped:
                 skipped_states.append(sid)
@@ -832,6 +1006,11 @@ def main() -> None:
         help="Re-run state + cross-state validation & refresh manifest/checksums without rebuilding .bin files",
     )
     parser.add_argument(
+        "--resume-staging",
+        action="store_true",
+        help="Reuse existing `.staging` binaries, run full validation gates, and promote if valid",
+    )
+    parser.add_argument(
         "--clean-manifest",
         action="store_true",
         help="Do not merge previously built state directories outside --packs",
@@ -871,6 +1050,7 @@ def main() -> None:
         merge_existing=not args.clean_manifest,
         force=args.force,
         validate_only=args.validate_only,
+        resume_staging=args.resume_staging,
         include_legacy=args.include_legacy,
         github_release_base_url=args.release_base_url,
         graph_version=args.graph_version,

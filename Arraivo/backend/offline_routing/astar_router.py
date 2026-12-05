@@ -682,6 +682,11 @@ class AStarRouter:
                 heapq.heappush(pq, (sc.proj_to_v_m + h, sc.proj_to_v_m, s_ord, sc.v_node_idx, -1))
 
         settled = 0
+        multi_limit = (
+            max(MAX_MULTI_STATE_SETTLED_NODES, sum(pk.num_nodes for pk in self.pack_list) * 2)
+            if use_dijkstra_reference
+            else MAX_MULTI_STATE_SETTLED_NODES
+        )
         best_goal_dist = float("inf")
         best_goal_dur = 0.0
         won_end_state: Optional[Tuple[int, int]] = None
@@ -712,7 +717,7 @@ class AStarRouter:
                         won_dc_idx = di
                         heapq.heappush(pq, (total_d, total_d, -2, -1, di))
 
-            if settled >= MAX_MULTI_STATE_SETTLED_NODES:
+            if settled >= multi_limit:
                 return PathfinderResult(
                     valid=False,
                     distance_km=None,
@@ -937,6 +942,25 @@ class AStarRouter:
             last_error = f"{pack.pack_id}:{pf.error_reason}"
 
         # 2. Direct cross-state unified A* across connected state packs (NO backbone required!)
+        if self.lazy_load and last_error.endswith(":disconnected_no_path") and candidates:
+            base_pid = candidates[0].pack_id
+            r_min_lat, r_max_lat = min(lat1, lat2) - 0.25, max(lat1, lat2) + 0.25
+            r_min_lng, r_max_lng = min(lon1, lon2) - 0.25, max(lon1, lon2) + 0.25
+            nbrs_for_base = set((self.state_adjacency.get(base_pid) or {}).keys()) | set(
+                self._get_indian_state_neighbors().get(base_pid, [])
+            )
+            for sid in sorted(nbrs_for_base):
+                if sid in self.packs or sid not in self.available_pack_specs:
+                    continue
+                bbox = self.available_pack_specs[sid].get("bbox") or {}
+                if not bbox or not (
+                    float(bbox.get("max_lat", -90.0)) < r_min_lat
+                    or float(bbox.get("min_lat", 90.0)) > r_max_lat
+                    or float(bbox.get("max_lng", -180.0)) < r_min_lng
+                    or float(bbox.get("min_lng", 180.0)) > r_max_lng
+                ):
+                    self.ensure_pack_loaded(sid)
+
         if len(self.packs) >= 2 and self.border_bridges:
             unified_pf = self._route_across_states_unified(
                 lat1, lon1, lat2, lon2, bearing_deg=bearing_deg, use_dijkstra_reference=use_dijkstra_reference
